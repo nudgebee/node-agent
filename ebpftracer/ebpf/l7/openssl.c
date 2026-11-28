@@ -16,8 +16,7 @@ __u64 ssl_known_fd(__u32 pid, __u64 ssl) {
 }
 
 // SSL_write(ssl, buf, num) and SSL_write_ex(ssl, buf, num, written).
-SEC("uprobe/openssl_SSL_write_enter")
-int openssl_SSL_write_enter(struct pt_regs *ctx) {
+UPROBE_NO_PREEMPT(openssl_SSL_write_enter) {
     __u64 tid = bpf_get_current_pid_tgid();
     __u32 pid = tid >> 32;
     __u64 ssl = (__u64)PT_REGS_PARM1(ctx);
@@ -67,8 +66,7 @@ int openssl_SSL_read_ex_enter(struct pt_regs *ctx) {
     return ssl_read_enter(ctx, (__u64 *)PT_REGS_PARM4(ctx));
 }
 
-SEC("uprobe/openssl_SSL_read_exit")
-int openssl_SSL_read_exit(struct pt_regs *ctx) {
+UPROBE_NO_PREEMPT(openssl_SSL_read_exit) {
     __u64 tid = bpf_get_current_pid_tgid();
     __u32 pid = tid >> 32;
     struct ssl_args *args = bpf_map_lookup_elem(&ssl_read_pending, &tid);

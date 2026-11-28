@@ -91,6 +91,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   up and once the agent is stopping; `node_agent_log_records_dropped_total`
   counts dropped records by `reason` (`backpressure`, `shutdown`, `rejected`).
 
+### Fixed
+
+- A kernel crash on recent kernels (x86-64 6.13+, arm64 6.17+) while capturing TLS
+  traffic. These kernels give each eBPF program one stack per CPU, and two threads in
+  the same TLS probe on one CPU could overwrite each other's. The probes now run with
+  preemption disabled on 6.10+.
+
 ### Security
 
 - Docker engine client moved from `github.com/docker/docker` (no release
