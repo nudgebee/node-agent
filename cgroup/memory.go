@@ -9,9 +9,10 @@ import (
 const maxMemory = 1 << 62
 
 type MemoryStat struct {
-	RSS   uint64
-	Cache uint64
-	Limit uint64
+	RSS        uint64
+	Cache      uint64
+	Limit      uint64
+	WorkingSet uint64
 }
 
 func (cg *Cgroup) MemoryStat() *MemoryStat {
@@ -36,6 +37,10 @@ func (cg *Cgroup) memoryStatV1() (*MemoryStat, error) {
 	if err != nil {
 		return nil, err
 	}
+	usage, err := common.ReadUintFromFile(path.Join(cgRoot, "memory", cg.subsystems["memory"], "memory.usage_in_bytes"))
+	if err != nil {
+		return nil, err
+	}
 	if limit > maxMemory {
 		limit = 0
 	}
@@ -48,9 +53,10 @@ func (cg *Cgroup) memoryStatV1() (*MemoryStat, error) {
 	//	 mapped_file is accounted only when the memory cgroup is owner of page
 	//	 cache.)
 	return &MemoryStat{
-		RSS:   vars["total_rss"] + vars["total_mapped_file"],
-		Cache: vars["total_cache"],
-		Limit: limit,
+		RSS:        vars["total_rss"] + vars["total_mapped_file"],
+		Cache:      vars["total_cache"],
+		Limit:      limit,
+		WorkingSet: workingSet(usage, vars["total_inactive_file"]),
 	}, nil
 }
 
@@ -63,9 +69,23 @@ func (cg *Cgroup) memoryStatV2() (*MemoryStat, error) {
 		return nil, err
 	}
 	limit, _ := common.ReadUintFromFile(path.Join(cg2Root, cg.subsystems[""], "memory.max"))
+	usage, err := common.ReadUintFromFile(path.Join(cg2Root, cg.subsystems[""], "memory.current"))
+	if err != nil {
+		return nil, err
+	}
 	return &MemoryStat{
-		RSS:   vars["anon"] + vars["file_mapped"],
-		Cache: vars["file"],
-		Limit: limit,
+		RSS:        vars["anon"] + vars["file_mapped"],
+		Cache:      vars["file"],
+		Limit:      limit,
+		WorkingSet: workingSet(usage, vars["inactive_file"]),
 	}, nil
+}
+
+// workingSet matches cAdvisor (and the kubelet's container_memory_working_set_bytes):
+// usage minus inactive file pages, floored at zero.
+func workingSet(usage, inactiveFile uint64) uint64 {
+	if inactiveFile > usage {
+		return 0
+	}
+	return usage - inactiveFile
 }
