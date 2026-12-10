@@ -9,6 +9,7 @@ import (
 	"time"
 
 	otel "github.com/agoda-com/opentelemetry-logs-go"
+	otelLogs "github.com/agoda-com/opentelemetry-logs-go/logs"
 	sdk "github.com/agoda-com/opentelemetry-logs-go/sdk/logs"
 	"github.com/coroot/coroot-node-agent/common"
 	"github.com/coroot/coroot-node-agent/flags"
@@ -113,6 +114,49 @@ func TestInitGzipsRequests(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("no export request")
 	}
+}
+
+// A JSON line without a level key is exported without a severity, however its keys
+// are named: an access log's "error":"" on a request that succeeded is not an error.
+// A level key, or a level word in a plain-text line, still sets one.
+func TestParsedRecordSeverity(t *testing.T) {
+	exp := withMemExporter(t, "node-a")
+	emit := OtelLogEmitter("/system.slice/web.service", nil, nil)
+	emitted := make(chan struct{}, 8)
+	ch := make(chan logparser.LogEntry, 8)
+	parser := logparser.NewParser(ch, nil, func(ts time.Time, level logparser.Level, hash, msg string, attrs map[string]string, stream string, offset int64) {
+		emit(ts, level, hash, msg, attrs, stream, offset)
+		emitted <- struct{}{}
+	}, 10*time.Millisecond, 100, true, nil, logparser.SensitiveConfig{})
+	t.Cleanup(parser.Stop)
+
+	lines := []string{
+		`{"method":"GET","uri":"/healthz","status":200,"error":""}`,
+		`{"level":"error","msg":"db down"}`,
+		`ERROR: connection refused`,
+	}
+	for _, line := range lines {
+		ch <- logparser.LogEntry{Timestamp: time.Now(), Content: line, Level: logparser.LevelUnknown}
+	}
+	for range lines {
+		select {
+		case <-emitted:
+		case <-time.After(5 * time.Second):
+			t.Fatal("record not emitted")
+		}
+	}
+
+	got := map[string]otelLogs.SeverityNumber{}
+	for _, r := range exp.records {
+		body, ok := r.Body().(string)
+		require.True(t, ok)
+		got[body] = *r.SeverityNumber()
+	}
+	assert.Equal(t, map[string]otelLogs.SeverityNumber{
+		`{"method":"GET","uri":"/healthz","status":200,"error":""}`: otelLogs.UNSPECIFIED,
+		"db down":                   otelLogs.ERROR, // a JSON line's body is its message
+		`ERROR: connection refused`: otelLogs.ERROR,
+	}, got)
 }
 
 // Containers outside Kubernetes keep the records they had, plus the stream.
