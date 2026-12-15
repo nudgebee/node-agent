@@ -28,6 +28,15 @@ func TestContainerIdToServiceName(t *testing.T) {
 		f("/k8s/default/hello-28283967-khz2f/xz"),
 		"/k8s/default/hello")
 
+	// A Job's pod is <job>-<suffix>; a Job name ending in digits keeps them.
+	assert.Equal(t,
+		f("/k8s/demo/shortjob-01-rkpn7/main"),
+		"/k8s/demo/shortjob-01")
+
+	assert.Equal(t,
+		f("/k8s/demo/migrate-v2-x7k9p/main"),
+		"/k8s/demo/migrate-v2")
+
 	// A CronJob pod within its schedule window has a /k8s-cronjob/ id
 	// (containers/registry.go); it gets the same name as the run above.
 	assert.Equal(t,

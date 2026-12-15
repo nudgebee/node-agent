@@ -176,6 +176,30 @@ func TestOtelLogEmitterOtherContainer(t *testing.T) {
 	assert.Equal(t, res, attrMap(exp.records[1].Resource().Attributes()), "the same resource for every record")
 }
 
+// A coloured logger's escape codes are taken out of the body, which the log
+// screens would otherwise show as raw [2m…[0m; the text they wrap stays.
+func TestOtelLogEmitterStripsANSI(t *testing.T) {
+	exp := withMemExporter(t, "node-a")
+	emit := OtelLogEmitter("/system.slice/shipping.service", nil, nil)
+	for _, msg := range []string{
+		"\x1b[2m2026-12-15T13:12:00Z\x1b[0m \x1b[32mINFO\x1b[0m shipped order 42",
+		"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ done",
+		"no colour [2m here",
+	} {
+		emit(time.Now(), logparser.LevelInfo, "", msg, nil, "", 0)
+	}
+	require.Len(t, exp.records, 3)
+	var bodies []string
+	for _, r := range exp.records {
+		bodies = append(bodies, r.Body().(string))
+	}
+	assert.Equal(t, []string{
+		"2026-12-15T13:12:00Z INFO shipped order 42",
+		"link done",
+		"no colour [2m here",
+	}, bodies)
+}
+
 // The owner is looked up again after ownerRefresh, so a pod first resolved as itself
 // (not indexed yet, and the API-server lookup failed: kind pod) gets its Deployment
 // instead of no workload for the container's lifetime. The resource is built once
