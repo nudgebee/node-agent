@@ -404,8 +404,8 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 
 // ansiEscape matches a terminal escape sequence: a CSI one such as the colour
 // codes ESC[2m … ESC[0m that coloured loggers write, an OSC one (a hyperlink or
-// a window title), or a two-byte one.
-var ansiEscape = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+// a window title), or a two-byte one (ESC and one of @ to Z, \ ] ^ _).
+var ansiEscape = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\\]^_])`)
 
 // stripANSI removes terminal escape sequences from a log message, which the
 // log screens would otherwise show as raw text ([2m…[0m). The text they wrap
