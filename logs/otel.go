@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -381,6 +382,7 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 			res = k8s.resource(base, now)
 		}
 
+		body := stripANSI(msg)
 		record := otelLogs.NewLogRecord(otelLogs.LogRecordConfig{
 			Timestamp:         &ts,
 			ObservedTimestamp: now,
@@ -388,7 +390,7 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 			SpanId:            spanId,
 			SeverityText:      &severityText,
 			SeverityNumber:    &severityNumber,
-			Body:              &msg,
+			Body:              &body,
 			Resource:          res, // schemaless, so merging it into the provider's never fails and drops the record
 			Attributes:        &attrs,
 		})
@@ -398,4 +400,19 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 		}
 		dlv.emit(src, offset, len(msg), func() { otelLogger.Emit(record) })
 	}
+}
+
+// ansiEscape matches a terminal escape sequence: a CSI one such as the colour
+// codes ESC[2m … ESC[0m that coloured loggers write, an OSC one (a hyperlink or
+// a window title), or a two-byte one.
+var ansiEscape = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
+
+// stripANSI removes terminal escape sequences from a log message, which the
+// log screens would otherwise show as raw text ([2m…[0m). The text they wrap
+// stays.
+func stripANSI(msg string) string {
+	if !strings.Contains(msg, "\x1b") {
+		return msg
+	}
+	return ansiEscape.ReplaceAllString(msg, "")
 }
