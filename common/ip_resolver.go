@@ -94,6 +94,13 @@ type Workload struct {
 	Instance  string
 }
 
+// PodOwner is one owner of a pod, under its own name. Workload is the identity
+// metrics use, which may be aggregated or a custom object's.
+type PodOwner struct {
+	Kind string
+	Name string
+}
+
 type InstanceMeta struct {
 	Region   string
 	Zone     string
@@ -1121,6 +1128,59 @@ func resolveLabelDerivedOwner(owner metav1.OwnerReference, labels map[string]str
 	return name, derived.kind, true
 }
 
+// ownerChain climbs from a pod's controller to its topmost owner (Pod ->
+// ReplicaSet -> Deployment) and returns every owner on the way, the controller
+// first. complete is false when the climb stopped at an owner the informers have
+// not delivered yet: a later call may then return more.
+func (resolver *K8sIPResolver) ownerChain(pod *MinimalPod, controller *metav1.OwnerReference) (chain []PodOwner, complete bool) {
+	complete = true
+	current := controller
+	chain = append(chain, PodOwner{Kind: current.Kind, Name: current.Name})
+	// The climb is depth-bounded. OwnerReferences are client-settable, so a
+	// circular chain (buggy controller, hand-edited ownerRef) would otherwise
+	// loop forever and wedge the collector goroutine, stalling every metric this
+	// resolver feeds. Real chains are at most two hops (Pod -> ReplicaSet ->
+	// Deployment, Pod -> Job -> CronJob).
+	for depth := 0; ; depth++ {
+		if depth >= maxOwnerChainDepth {
+			// Exhausting the bound means the chain is malformed. Treat it as
+			// terminal rather than transient: re-walking it on every scrape would
+			// burn CPU forever, and retrying cannot fix a cycle. Keep the owners
+			// resolved so far.
+			klog.Warningf("owner chain for pod %s/%s exceeded max depth %d at %s/%s — possible circular ownerReferences",
+				pod.Namespace, pod.Name, maxOwnerChainDepth, current.Kind, current.Name)
+			break
+		}
+		next, err := resolver.getControllerOfOwner(current)
+		if err != nil {
+			if errors.Is(err, errOwnerNotCached) {
+				complete = false
+			}
+			klog.V(5).Infof("couldn't retrieve owner of %s/%s (%s): %v", pod.Namespace, current.Name, current.Kind, err)
+			break
+		}
+		if next == nil {
+			// Reached the top of the chain.
+			break
+		}
+		chain = append(chain, PodOwner{Kind: next.Kind, Name: next.Name})
+		current = next
+	}
+
+	// Fallback for a ReplicaSet at the top: its owning Deployment was not in the
+	// cache, so derive the Deployment name from the ReplicaSet's pod-template
+	// hash suffix rather than publishing a name that churns on every rollout.
+	// Only applied to the `<name>-<hash>` form that Deployments generate; a bare
+	// ReplicaSet (created directly, no hash suffix) is left untouched.
+	top := &chain[len(chain)-1]
+	if top.Kind == "ReplicaSet" {
+		if stripped, ok := stripPodTemplateHash(top.Name); ok {
+			*top = PodOwner{Kind: "Deployment", Name: stripped}
+		}
+	}
+	return chain, complete
+}
+
 func (resolver *K8sIPResolver) resolvePodDescriptor(pod *MinimalPod) Workload {
 	existing, ok := resolver.snapshot.PodDescriptors.Load(pod.UID)
 	if ok {
@@ -1141,70 +1201,14 @@ func (resolver *K8sIPResolver) resolvePodDescriptor(pod *MinimalPod) Workload {
 	// series with kind=Deployment and kind=ReplicaSet for the same workload.
 	cacheable := true
 
-	// Resolve owner hierarchy using OwnerReferences from MinimalPod
-	if len(pod.OwnerReferences) > 0 {
-		// Find the controller owner reference
-		for _, ownerRef := range pod.OwnerReferences {
-			if ownerRef.Controller == nil || !*ownerRef.Controller {
-				continue
-			}
-			name = ownerRef.Name
-			kind = ownerRef.Kind
-			if derivedName, derivedKind, ok := resolveLabelDerivedOwner(ownerRef, pod.Labels); ok {
-				name = derivedName
-				kind = derivedKind
-				break
-			}
-			// Climb to the top of the ownership chain (e.g. Pod -> ReplicaSet ->
-			// Deployment). NOTE: `current` and `err` are deliberately declared in
-			// this scope. The previous implementation used `:=` inside an `if`
-			// statement, which shadowed the outer error and left it permanently
-			// nil, so a failed climb was still treated as a success and cached.
-			current := ownerRef.DeepCopy()
-			// The climb is depth-bounded. OwnerReferences are client-settable, so
-			// a circular chain (buggy controller, hand-edited ownerRef) would
-			// otherwise loop forever and wedge the collector goroutine, stalling
-			// every metric this resolver feeds. Real chains are at most two hops
-			// (Pod -> ReplicaSet -> Deployment, Pod -> Job -> CronJob).
-			for depth := 0; ; depth++ {
-				if depth >= maxOwnerChainDepth {
-					// Exhausting the bound means the chain is malformed. Treat it
-					// as terminal rather than transient: re-walking it on every
-					// scrape would burn CPU forever, and retrying cannot fix a
-					// cycle. Keep the identity resolved so far.
-					klog.Warningf("owner chain for pod %s/%s exceeded max depth %d at %s/%s — possible circular ownerReferences",
-						namespace, pod.Name, maxOwnerChainDepth, kind, name)
-					break
-				}
-				next, err := resolver.getControllerOfOwner(current)
-				if err != nil {
-					if errors.Is(err, errOwnerNotCached) {
-						cacheable = false
-					}
-					klog.V(5).Infof("couldn't retrieve owner of %s/%s (%s): %v", namespace, name, kind, err)
-					break
-				}
-				if next == nil {
-					// Reached the top of the chain — this is the real workload.
-					break
-				}
-				name = next.Name
-				kind = next.Kind
-				current = next
-			}
-			break
-		}
-	}
-
-	// Fallback for an unresolvable ReplicaSet: its owning Deployment was not in
-	// the cache, so derive the Deployment name from the ReplicaSet's pod-template
-	// hash suffix rather than publishing a name that churns on every rollout.
-	// Only applied to the `<name>-<hash>` form that Deployments generate; a bare
-	// ReplicaSet (created directly, no hash suffix) is left untouched.
-	if kind == "ReplicaSet" {
-		if stripped, ok := stripPodTemplateHash(name); ok {
-			name = stripped
-			kind = "Deployment"
+	if controller := getControllerOwnerRef(pod.OwnerReferences); controller != nil {
+		if derivedName, derivedKind, ok := resolveLabelDerivedOwner(*controller, pod.Labels); ok {
+			name, kind = derivedName, derivedKind
+		} else {
+			var chain []PodOwner
+			chain, cacheable = resolver.ownerChain(pod, controller)
+			top := chain[len(chain)-1] // the real workload
+			name, kind = top.Name, top.Kind
 		}
 	}
 
@@ -1251,50 +1255,93 @@ func (resolver *K8sIPResolver) resolvePodDescriptor(pod *MinimalPod) Workload {
 	return result
 }
 
-func (resolver *K8sIPResolver) ResolvePodOwner(podName string, podNamespace string) Workload {
-	if uidVal, ok := resolver.snapshot.PodNameIndex.Load(podNamespace + "/" + podName); ok {
-		uid, ok := uidVal.(types.UID)
-		if !ok {
-			klog.V(5).Infof("type confusion in PodNameIndex for %s/%s", podNamespace, podName)
-			return Workload{}
-		}
-		if podVal, ok := resolver.snapshot.Pods.Load(uid); ok {
-			pod, ok := podVal.(MinimalPod)
-			if !ok {
-				klog.V(5).Infof("type confusion in Pods cache for %s/%s", podNamespace, podName)
-				return Workload{}
-			}
-			return resolver.resolvePodDescriptor(&pod)
-		}
-	}
+// errPodNotCached means the informers have not delivered the pod, or have
+// already dropped it.
+var errPodNotCached = errors.New("pod not in informer cache")
 
-	// Fallback to API server if not in cache (should be rare)
-	pods, err := resolver.clientset.CoreV1().Pods(podNamespace).Get(context.Background(), podName, metav1.GetOptions{})
+func (resolver *K8sIPResolver) cachedPod(podName string, podNamespace string) (*MinimalPod, error) {
+	uidVal, ok := resolver.snapshot.PodNameIndex.Load(podNamespace + "/" + podName)
+	if !ok {
+		return nil, errPodNotCached
+	}
+	uid, ok := uidVal.(types.UID)
+	if !ok {
+		return nil, fmt.Errorf("type confusion in PodNameIndex for %s/%s", podNamespace, podName)
+	}
+	podVal, ok := resolver.snapshot.Pods.Load(uid)
+	if !ok {
+		return nil, errPodNotCached
+	}
+	pod, ok := podVal.(MinimalPod)
+	if !ok {
+		return nil, fmt.Errorf("type confusion in Pods cache for %s/%s", podNamespace, podName)
+	}
+	return &pod, nil
+}
+
+func (resolver *K8sIPResolver) fetchPod(podName string, podNamespace string) (*MinimalPod, error) {
+	pod, err := resolver.clientset.CoreV1().Pods(podNamespace).Get(context.Background(), podName, metav1.GetOptions{})
 	if err != nil {
-		return Workload{
-			Name:      podName,
-			Namespace: podNamespace,
-			// Lowercase "pod" to match resolvePodDescriptor's default. This path
-			// previously returned "Pod", so an unowned pod got a different kind
-			// depending on which code path resolved it, splitting one workload
-			// across two series. The lowercase spelling is the one already
-			// present in the TSDB, and it keeps the convention that non-k8s-owner
-			// sentinels ("pod", "node", "external") are lowercase while real
-			// owner Kinds ("Deployment", "StatefulSet") keep their k8s casing.
-			Kind:     "pod",
-			Region:   "",
-			Zone:     "",
-			Instance: "",
+		return nil, err
+	}
+	return &MinimalPod{
+		UID:             pod.UID,
+		Name:            pod.Name,
+		Namespace:       pod.Namespace,
+		Labels:          pod.Labels,
+		NodeName:        pod.Spec.NodeName,
+		PodIPs:          pod.Status.PodIPs,
+		OwnerReferences: pod.ObjectMeta.OwnerReferences,
+	}, nil
+}
+
+func (resolver *K8sIPResolver) ResolvePodOwner(podName string, podNamespace string) Workload {
+	pod, err := resolver.cachedPod(podName, podNamespace)
+	if errors.Is(err, errPodNotCached) {
+		// Fallback to API server if not in cache (should be rare)
+		pod, err = resolver.fetchPod(podName, podNamespace)
+		if err != nil {
+			return Workload{
+				Name:      podName,
+				Namespace: podNamespace,
+				// Lowercase "pod" to match resolvePodDescriptor's default. This path
+				// previously returned "Pod", so an unowned pod got a different kind
+				// depending on which code path resolved it, splitting one workload
+				// across two series. The lowercase spelling is the one already
+				// present in the TSDB, and it keeps the convention that non-k8s-owner
+				// sentinels ("pod", "node", "external") are lowercase while real
+				// owner Kinds ("Deployment", "StatefulSet") keep their k8s casing.
+				Kind: "pod",
+			}
 		}
 	}
-	minPod := &MinimalPod{
-		UID:             pods.UID,
-		Name:            pods.Name,
-		Namespace:       pods.Namespace,
-		Labels:          pods.Labels,
-		NodeName:        pods.Spec.NodeName,
-		PodIPs:          pods.Status.PodIPs,
-		OwnerReferences: pods.ObjectMeta.OwnerReferences,
+	if err != nil {
+		klog.V(5).Infoln(err)
+		return Workload{}
 	}
-	return resolver.resolvePodDescriptor(minPod)
+	return resolver.resolvePodDescriptor(pod)
+}
+
+// ResolvePodOwnerChain returns a pod's owners under their own names, its
+// controller first and its topmost owner last. ResolvePodOwner instead gives the
+// identity metrics use, where a standalone Job is aggregated to bound cardinality
+// and an operator's object hides the StatefulSet it created.
+//
+// complete is false when a later call may return more: the pod was not found, or
+// an owner is not cached yet. With cacheOnly, a pod missing from the cache is not
+// looked up on the API server.
+func (resolver *K8sIPResolver) ResolvePodOwnerChain(podName string, podNamespace string, cacheOnly bool) (owners []PodOwner, complete bool) {
+	pod, err := resolver.cachedPod(podName, podNamespace)
+	if errors.Is(err, errPodNotCached) && !cacheOnly {
+		pod, err = resolver.fetchPod(podName, podNamespace)
+	}
+	if err != nil {
+		klog.V(5).Infof("couldn't resolve the owners of pod %s/%s: %v", podNamespace, podName, err)
+		return nil, false
+	}
+	controller := getControllerOwnerRef(pod.OwnerReferences)
+	if controller == nil {
+		return nil, true
+	}
+	return resolver.ownerChain(pod, controller)
 }

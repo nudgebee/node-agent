@@ -2120,7 +2120,9 @@ func (c *Container) logsK8sContainer() *logs.K8sContainer {
 	namespace := c.metadata.labels["io.kubernetes.pod.namespace"]
 	k := &logs.K8sContainer{Namespace: namespace, Pod: pod, Container: c.metadata.labels["io.kubernetes.container.name"]}
 	if c.ip_resolver != nil {
-		k.Owner = func() common.Workload { return c.ip_resolver.ResolvePodOwner(pod, namespace) }
+		k.Owners = func(cacheOnly bool) ([]common.PodOwner, bool) {
+			return c.ip_resolver.ResolvePodOwnerChain(pod, namespace, cacheOnly)
+		}
 	}
 	return k
 }
