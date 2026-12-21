@@ -34,8 +34,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fleet install guide and an Ansible playbook for installing the agent on many hosts at once.
 - Exported container logs carry `k8s.namespace.name`, `k8s.pod.name`,
   `k8s.container.name`, `k8s.node.name` (new `NODE_NAME` / `--node-name`,
-  default: the host name), a Deployment, StatefulSet, DaemonSet or CronJob
-  owner's `k8s.<kind>.name`, and `log.iostream`.
+  default: the host name), `k8s.<kind>.name` of the pod's owners (Deployment,
+  StatefulSet, DaemonSet, CronJob, Job, also when an operator's object owns
+  them), and `log.iostream`.
   Their record time is the line's own time from the container runtime, and
   lines the runtime split are joined.
 - `LOGS_POSITIONS_FILE` / `--logs-positions-file`: where the agent saves how

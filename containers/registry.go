@@ -60,6 +60,9 @@ type IPResolver interface {
 	StartWatching() error
 	StopWatching()
 	ResolvePodOwner(string, string) common.Workload
+	// ResolvePodOwnerChain names a pod's owners as they are, where ResolvePodOwner
+	// gives the identity metrics use.
+	ResolvePodOwnerChain(podName, podNamespace string, cacheOnly bool) (owners []common.PodOwner, complete bool)
 }
 
 type NodeConstLabels struct {

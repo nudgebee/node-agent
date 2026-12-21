@@ -33,49 +33,63 @@ var (
 	nodeName string
 )
 
-// ownerRefresh is how long a container's records reuse its pod's resolved owner.
-// The owner can resolve late: a pod the resolver has not indexed yet is looked up
-// through the API server, which reports it as the pod itself (kind pod) when that
-// call fails, and a CronJob's pod whose Job is not cached yet resolves to the Job.
-// So the owner is looked up again rather than kept for the container's lifetime.
+// ownerRefresh is how often a container whose pod's owners are not all known looks
+// them up again. They can resolve late: the resolver may not have indexed the pod
+// yet, or a CronJob's pod may be known before its Job.
 const ownerRefresh = time.Minute
 
 // K8sContainer labels a Kubernetes container's records with the attributes log
 // queries filter on: k8s.namespace.name, k8s.pod.name, k8s.container.name,
-// k8s.node.name and the top-level owner's k8s.<kind>.name.
+// k8s.node.name and k8s.<kind>.name of the pod's owners.
 type K8sContainer struct {
 	Namespace string
 	Pod       string
 	Container string
-	// Owner resolves the pod's top-level owner; nil means none is known.
-	Owner func() common.Workload
+	// Owners returns the pod's owners, its controller first; nil means none can be
+	// known. complete means a later call returns nothing more. With cacheOnly it
+	// must not wait for the API server.
+	Owners func(cacheOnly bool) (owners []common.PodOwner, complete bool)
 
-	owner   common.Workload
-	ownerAt time.Time
-	res     *resource.Resource
+	owners         []common.PodOwner
+	ownersComplete bool
+	ownersAt       time.Time
+	res            *resource.Resource
 }
 
 // ownerAttrKeys are the owner kinds with a semantic-convention attribute that log
-// queries read as the workload. Any other owner (ReplicaSet, Rollout, a bare pod)
-// sets none, and queries fall back to the pod name. So does a Job: the resolver
-// reports a standalone Job (AGGREGATE_EPHEMERAL_WORKLOADS) under an aggregated
-// name, which k8s.job.name must not carry.
+// queries read as the workload. Any other owner (ReplicaSet, Rollout, an
+// operator's custom object) sets none; with no owner in this list, queries fall
+// back to the pod name.
 var ownerAttrKeys = map[string]attribute.Key{
 	"Deployment":  semconv.K8SDeploymentNameKey,
 	"StatefulSet": semconv.K8SStatefulSetNameKey,
 	"DaemonSet":   semconv.K8SDaemonSetNameKey,
 	"CronJob":     semconv.K8SCronJobNameKey,
+	"Job":         semconv.K8SJobNameKey,
+}
+
+// lookUpOwners asks for the pod's owners until the answer is complete, which is
+// then final: owners don't change while a container runs, and a finished Job's pod
+// can be gone before its last lines are sent. An incomplete answer only ever adds
+// owners.
+func (k *K8sContainer) lookUpOwners(cacheOnly bool) {
+	if k.Owners == nil || k.ownersComplete {
+		return
+	}
+	owners, complete := k.Owners(cacheOnly)
+	if complete || len(owners) > len(k.owners) {
+		k.owners, k.res = owners, nil
+	}
+	k.ownersComplete = complete
 }
 
 // resource is the resource of a record emitted at now: base plus the Kubernetes
-// attributes. It is built once, and again only when the pod's resolved owner changes.
+// attributes. It is built once, and again only when more owners become known.
 // Called from the container's parser goroutine only.
 func (k *K8sContainer) resource(base []attribute.KeyValue, now time.Time) *resource.Resource {
-	if k.Owner != nil && now.Sub(k.ownerAt) >= ownerRefresh {
-		if owner := k.Owner(); owner != k.owner {
-			k.owner, k.res = owner, nil
-		}
-		k.ownerAt = now
+	if now.Sub(k.ownersAt) >= ownerRefresh {
+		k.lookUpOwners(false)
+		k.ownersAt = now
 	}
 	if k.res != nil {
 		return k.res
@@ -88,8 +102,12 @@ func (k *K8sContainer) resource(base []attribute.KeyValue, now time.Time) *resou
 	if nodeName != "" {
 		attrs = append(attrs, semconv.K8SNodeName(nodeName))
 	}
-	if key, ok := ownerAttrKeys[k.owner.Kind]; ok && k.owner.Name != "" {
-		attrs = append(attrs, key.String(k.owner.Name))
+	// From the top down: the last value of a repeated key is kept, so of two owners
+	// of one kind (a circular chain) the one nearest the pod is.
+	for _, owner := range slices.Backward(k.owners) {
+		if key, ok := ownerAttrKeys[owner.Kind]; ok && owner.Name != "" {
+			attrs = append(attrs, key.String(owner.Name))
+		}
 	}
 	k.res = resource.NewSchemaless(attrs...)
 	return k.res
@@ -350,6 +368,13 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 	base := []attribute.KeyValue{
 		semconv.ServiceName(common.ContainerIdToOtelServiceName(containerId)),
 		semconv.ContainerID(containerId),
+	}
+	if k8s != nil {
+		// Now rather than at the first record, which comes at least a second after its
+		// line: a short Job and its pod can be deleted by then. Only from the cache,
+		// because the registry's lock is held here. The first record asks again if
+		// this did not find everything.
+		k8s.lookUpOwners(true)
 	}
 	// Outside Kubernetes, every record has the same resource.
 	res := resource.NewSchemaless(base...)
