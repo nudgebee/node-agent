@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Container image carries its license files under `/licenses` and its own `name`,
   `vendor`, `maintainer` and related labels, for Red Hat certification.
+- A JSON-formatted log is exported as the line it was written as, instead of as its
+  message with its other fields as record attributes, so a query reads its fields under
+  their own names. Its severity and trace context are set as before.
+  `--logs-json-fields-as-attributes` / `LOGS_JSON_FIELDS_AS_ATTRIBUTES` restores the old
+  records.
 
 ### Added
 

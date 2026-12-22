@@ -41,6 +41,7 @@ func withMemExporter(t *testing.T, node string) *memExporter {
 // A Kubernetes container's records carry the attributes log queries filter on, the
 // line's own time, and its stream.
 func TestOtelLogEmitterKubernetesRecord(t *testing.T) {
+	withJSONFieldsAsAttributes(t)
 	exp := withMemExporter(t, "node-a")
 	ownerCalls := 0
 	k8s := &K8sContainer{
@@ -127,7 +128,7 @@ func TestParsedRecordSeverity(t *testing.T) {
 	parser := logparser.NewParser(ch, nil, func(ts time.Time, level logparser.Level, hash, msg string, attrs map[string]string, stream string, offset int64) {
 		emit(ts, level, hash, msg, attrs, stream, offset)
 		emitted <- struct{}{}
-	}, 10*time.Millisecond, 100, true, nil, logparser.SensitiveConfig{})
+	}, 10*time.Millisecond, 100, true, nil, logparser.SensitiveConfig{}, ParserOptions()...)
 	t.Cleanup(parser.Stop)
 
 	lines := []string{
@@ -154,8 +155,8 @@ func TestParsedRecordSeverity(t *testing.T) {
 	}
 	assert.Equal(t, map[string]otelLogs.SeverityNumber{
 		`{"method":"GET","uri":"/healthz","status":200,"error":""}`: otelLogs.UNSPECIFIED,
-		"db down":                   otelLogs.ERROR, // a JSON line's body is its message
-		`ERROR: connection refused`: otelLogs.ERROR,
+		`{"level":"error","msg":"db down"}`:                         otelLogs.ERROR,
+		`ERROR: connection refused`:                                 otelLogs.ERROR,
 	}, got)
 }
 
