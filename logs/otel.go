@@ -285,11 +285,31 @@ const patternHashKey = "pattern.hash"
 // was written to ("stdout" / "stderr").
 const logIostreamKey = attribute.Key("log.iostream")
 
+// ParserOptions are the options every container's log parser is made with. A JSON line
+// is exported as it was written, so a query can read its fields under their own names,
+// as it would from Loki.
+func ParserOptions() []logparser.Option {
+	if *flags.LogsJsonFieldsAsAttributes {
+		return nil
+	}
+	return []logparser.Option{logparser.WithRawBody()}
+}
+
+// logRecordAttrs returns a record's attributes and the trace context its line carries.
+// The line's own fields stay in its body, and are attributes too only with
+// logs-json-fields-as-attributes.
 func logRecordAttrs(patternHash string, attributes map[string]string) ([]attribute.KeyValue, *trace.TraceID, *trace.SpanID) {
 	var traceId *trace.TraceID
 	var spanId *trace.SpanID
 	var spanIdAttr string
-	attrs := make([]attribute.KeyValue, 0, len(attributes)+1)
+	// By default the body is the raw line, so its fields are not copied here:
+	// only the pattern hash, and log.iostream, which the caller appends.
+	keep := *flags.LogsJsonFieldsAsAttributes
+	n := 2
+	if keep {
+		n = len(attributes) + 2
+	}
+	attrs := make([]attribute.KeyValue, 0, n)
 	attrs = append(attrs, attribute.Key(patternHashKey).String(patternHash))
 	for k, v := range attributes {
 		if k == patternHashKey { // the agent's own; a duplicate key would hide it
@@ -311,10 +331,14 @@ func logRecordAttrs(patternHash string, attributes map[string]string) ([]attribu
 				}
 			}
 		}
-		attrs = append(attrs, attribute.Key(k).String(v))
+		if keep {
+			attrs = append(attrs, attribute.Key(k).String(v))
+		}
 	}
 	if spanId != nil && traceId == nil { // a span id means nothing without its trace
-		attrs = append(attrs, attribute.Key(spanIdAttr).String(attributes[spanIdAttr]))
+		if keep {
+			attrs = append(attrs, attribute.Key(spanIdAttr).String(attributes[spanIdAttr]))
+		}
 		spanId = nil
 	}
 	return attrs, traceId, spanId
