@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   their own names. Its severity and trace context are set as before.
   `--logs-json-fields-as-attributes` / `LOGS_JSON_FIELDS_AS_ATTRIBUTES` restores the old
   records.
+- A coloured log line whose level word the parser could not see through the colour
+  codes (`ESC[31mERROR ESC[0m`) gets its severity from the uncoloured line, instead of
+  being exported with none.
 
 ### Added
 
