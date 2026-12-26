@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.10'
+          go-version: '1.27.5'
       - name: Install systemd headers
         run: |
           sudo apt-get update
@@ -33,11 +33,13 @@ jobs:
       # unchecked assertion in an informer handler is fatal, not recoverable.
       # Must be built with Go >= the go directive in go.mod, otherwise it
       # refuses to load the config ("the Go language version used to build
-      # golangci-lint is lower than the targeted Go version").
+      # golangci-lint is lower than the targeted Go version"). It must also be
+      # able to read the export data of the Go version set up above: v2.13.2
+      # cannot read Go 1.27.5's and fails every package with typecheck errors.
       - name: golangci-lint (forcetypeassert)
         uses: golangci/golangci-lint-action@v9
         with:
-          version: v2.13.2
+          version: v2.16.0
           args: --timeout=8m
       # /containers transitively imports github.com/NVIDIA/go-nvml. The
       # bindings register NVML symbols (including some only present in

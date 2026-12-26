@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A coloured log line whose level word the parser could not see through the colour
   codes (`ESC[31mERROR ESC[0m`) gets its severity from the uncoloured line, instead of
   being exported with none.
+- Built with Go 1.27.5 (was 1.26.10).
 
 ### Added
 
