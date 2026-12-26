@@ -201,6 +201,35 @@ func TestOtelLogEmitterStripsANSI(t *testing.T) {
 	}, bodies)
 }
 
+// A coloured line the parser left unknown takes the level its stored, uncoloured text
+// shows. A level the parser found, and a line without colour, are kept.
+func TestOtelLogEmitterLevelAfterANSIStrip(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		level    logparser.Level
+		msg      string
+		text     string
+		severity otelLogs.SeverityNumber
+	}{
+		{"coloured error word", logparser.LevelUnknown, "\x1b[31mERROR\x1b[0m boom", "error", otelLogs.ERROR},
+		{"coloured warning word", logparser.LevelUnknown, "2026-12-23T03:31:03Z \x1b[33mWRN\x1b[0m slow request", "warning", otelLogs.WARN},
+		{"coloured, no level word", logparser.LevelUnknown, "\x1b[2mGET /health 200\x1b[0m", "unknown", otelLogs.UNSPECIFIED},
+		{"no colour", logparser.LevelUnknown, "request failed: ERROR boom", "unknown", otelLogs.UNSPECIFIED},
+		{"level from the parser", logparser.LevelInfo, "\x1b[32mINFO\x1b[0m ERROR count is 0", "info", otelLogs.INFO},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			exp := withMemExporter(t, "node-a")
+			OtelLogEmitter("/system.slice/shipping.service", nil, nil)(time.Now(), c.level, "", c.msg, nil, "", 0)
+			require.Len(t, exp.records, 1)
+			r := exp.records[0]
+			require.NotNil(t, r.SeverityText())
+			require.NotNil(t, r.SeverityNumber())
+			assert.Equal(t, c.text, *r.SeverityText())
+			assert.Equal(t, c.severity, *r.SeverityNumber())
+		})
+	}
+}
+
 type ownersAnswer struct {
 	owners   []common.PodOwner
 	complete bool
