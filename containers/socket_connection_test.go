@@ -34,6 +34,9 @@ func (r stubResolver) CacheDNS(string, string) common.Workload        { return c
 func (r stubResolver) StartWatching() error                           { return nil }
 func (r stubResolver) StopWatching()                                  {}
 func (r stubResolver) ResolvePodOwner(string, string) common.Workload { return common.Workload{} }
+func (r stubResolver) ResolvePodOwnerChain(string, string, bool) ([]common.PodOwner, bool) {
+	return nil, true
+}
 
 func newSocketTestContainer(t *testing.T, names map[string]string) *Container {
 	t.Helper()

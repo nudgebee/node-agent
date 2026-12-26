@@ -16,8 +16,15 @@ func attrMap(attrs []attribute.KeyValue) map[string][]string {
 }
 
 func TestLogRecordAttrs(t *testing.T) {
+	// By default the line's fields stay in its body.
+	attrs, traceId, _ := logRecordAttrs("1234", map[string]string{"user": "alice", "span_id": "00f067aa0ba902b7"})
+	assert.Equal(t, map[string][]string{"pattern.hash": {"1234"}}, attrMap(attrs))
+	assert.Nil(t, traceId)
+
+	withJSONFieldsAsAttributes(t)
+
 	// a JSON field named like the agent's attribute neither duplicates nor replaces it
-	attrs, _, _ := logRecordAttrs("1234", map[string]string{"pattern.hash": "spoofed", "user": "alice"})
+	attrs, _, _ = logRecordAttrs("1234", map[string]string{"pattern.hash": "spoofed", "user": "alice"})
 	assert.Equal(t, map[string][]string{"pattern.hash": {"1234"}, "user": {"alice"}}, attrMap(attrs))
 
 	// hex trace context

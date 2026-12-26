@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Container image carries its license files under `/licenses` and its own `name`,
   `vendor`, `maintainer` and related labels, for Red Hat certification.
+- A JSON-formatted log is exported as the line it was written as, instead of as its
+  message with its other fields as record attributes, so a query reads its fields under
+  their own names. Its severity and trace context are set as before.
+  `--logs-json-fields-as-attributes` / `LOGS_JSON_FIELDS_AS_ATTRIBUTES` restores the old
+  records.
+- A coloured log line whose level word the parser could not see through the colour
+  codes (`ESC[31mERROR ESC[0m`) gets its severity from the uncoloured line, instead of
+  being exported with none.
 
 ### Added
 
@@ -34,8 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fleet install guide and an Ansible playbook for installing the agent on many hosts at once.
 - Exported container logs carry `k8s.namespace.name`, `k8s.pod.name`,
   `k8s.container.name`, `k8s.node.name` (new `NODE_NAME` / `--node-name`,
-  default: the host name), a Deployment, StatefulSet, DaemonSet or CronJob
-  owner's `k8s.<kind>.name`, and `log.iostream`.
+  default: the host name), `k8s.<kind>.name` of the pod's owners (Deployment,
+  StatefulSet, DaemonSet, CronJob, Job, also when an operator's object owns
+  them), and `log.iostream`.
   Their record time is the line's own time from the container runtime, and
   lines the runtime split are joined.
 - `LOGS_POSITIONS_FILE` / `--logs-positions-file`: where the agent saves how

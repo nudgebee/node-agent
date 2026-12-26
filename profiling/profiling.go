@@ -55,10 +55,10 @@ func Init(hostId, hostName string) chan<- containers.ProcessInfo {
 	}
 	klog.Infoln("profiles endpoint:", endpointUrl.String())
 
-	constLabels = labels.Labels{
-		{Name: "host.name", Value: hostName},
-		{Name: "host.id", Value: hostId},
-	}
+	constLabels = labels.FromStrings(
+		"host.name", hostName,
+		"host.id", hostId,
+	)
 
 	reg := prometheus.NewRegistry()
 	so := ebpfspy.SessionOptions{
@@ -152,20 +152,17 @@ func collect() {
 func upload(b *pprof.ProfileBuilder) error {
 	u := *endpointUrl
 	q := u.Query()
-	for _, l := range b.Labels {
+	b.Labels.Range(func(l labels.Label) {
 		switch l.Name {
 		case "service_name":
-			l.Name = "service.name"
+			q.Set("service.name", l.Value)
 		case "__container_id__":
-			l.Name = "container.id"
-		default:
-			continue
+			q.Set("container.id", l.Value)
 		}
+	})
+	constLabels.Range(func(l labels.Label) {
 		q.Set(l.Name, l.Value)
-	}
-	for _, l := range constLabels {
-		q.Set(l.Name, l.Value)
-	}
+	})
 	u.RawQuery = q.Encode()
 
 	b.Profile.SampleType[0].Type = "ebpf:cpu:nanoseconds"

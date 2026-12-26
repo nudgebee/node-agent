@@ -41,13 +41,14 @@ func withMemExporter(t *testing.T, node string) *memExporter {
 // A Kubernetes container's records carry the attributes log queries filter on, the
 // line's own time, and its stream.
 func TestOtelLogEmitterKubernetesRecord(t *testing.T) {
+	withJSONFieldsAsAttributes(t)
 	exp := withMemExporter(t, "node-a")
 	ownerCalls := 0
 	k8s := &K8sContainer{
 		Namespace: "shop", Pod: "checkout-7d9f8b6c4-x2x9q", Container: "app",
-		Owner: func() common.Workload {
+		Owners: func(bool) ([]common.PodOwner, bool) {
 			ownerCalls++
-			return common.Workload{Name: "checkout", Namespace: "shop", Kind: "Deployment"}
+			return []common.PodOwner{{Kind: "ReplicaSet", Name: "checkout-7d9f8b6c4"}, {Kind: "Deployment", Name: "checkout"}}, true
 		},
 	}
 	emit := OtelLogEmitter("/k8s/shop/checkout-7d9f8b6c4-x2x9q/app", k8s, nil)
@@ -127,7 +128,7 @@ func TestParsedRecordSeverity(t *testing.T) {
 	parser := logparser.NewParser(ch, nil, func(ts time.Time, level logparser.Level, hash, msg string, attrs map[string]string, stream string, offset int64) {
 		emit(ts, level, hash, msg, attrs, stream, offset)
 		emitted <- struct{}{}
-	}, 10*time.Millisecond, 100, true, nil, logparser.SensitiveConfig{})
+	}, 10*time.Millisecond, 100, true, nil, logparser.SensitiveConfig{}, ParserOptions()...)
 	t.Cleanup(parser.Stop)
 
 	lines := []string{
@@ -154,8 +155,8 @@ func TestParsedRecordSeverity(t *testing.T) {
 	}
 	assert.Equal(t, map[string]otelLogs.SeverityNumber{
 		`{"method":"GET","uri":"/healthz","status":200,"error":""}`: otelLogs.UNSPECIFIED,
-		"db down":                   otelLogs.ERROR, // a JSON line's body is its message
-		`ERROR: connection refused`: otelLogs.ERROR,
+		`{"level":"error","msg":"db down"}`:                         otelLogs.ERROR,
+		`ERROR: connection refused`:                                 otelLogs.ERROR,
 	}, got)
 }
 
@@ -176,52 +177,162 @@ func TestOtelLogEmitterOtherContainer(t *testing.T) {
 	assert.Equal(t, res, attrMap(exp.records[1].Resource().Attributes()), "the same resource for every record")
 }
 
-// The owner is looked up again after ownerRefresh, so a pod first resolved as itself
-// (not indexed yet, and the API-server lookup failed: kind pod) gets its Deployment
-// instead of no workload for the container's lifetime. The resource is built once
-// and again only when the owner changes. Kinds log queries can't read set none, nor
-// does a Job, whose resolved name can be an aggregate.
-func TestK8sContainerOwnerIsRefreshed(t *testing.T) {
-	calls := 0
-	owners := []common.Workload{
-		{Name: "checkout-7d9f8b6c4-x2x9q", Namespace: "shop", Kind: "pod"},
-		{Name: "checkout", Namespace: "shop", Kind: "Deployment"},
+// A coloured logger's escape codes are taken out of the body, which the log
+// screens would otherwise show as raw [2m…[0m; the text they wrap stays.
+func TestOtelLogEmitterStripsANSI(t *testing.T) {
+	exp := withMemExporter(t, "node-a")
+	emit := OtelLogEmitter("/system.slice/shipping.service", nil, nil)
+	for _, msg := range []string{
+		"\x1b[2m2026-12-15T13:12:00Z\x1b[0m \x1b[32mINFO\x1b[0m shipped order 42",
+		"\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ done",
+		"no colour [2m here",
+	} {
+		emit(time.Now(), logparser.LevelInfo, "", msg, nil, "", 0)
 	}
-	k := &K8sContainer{Namespace: "shop", Pod: "checkout-7d9f8b6c4-x2x9q", Container: "c", Owner: func() common.Workload {
-		w := owners[min(calls, len(owners)-1)]
-		calls++
-		return w
-	}}
-	base := []attribute.KeyValue{attribute.String("container.id", "/k8s/shop/checkout-7d9f8b6c4-x2x9q/c")}
+	require.Len(t, exp.records, 3)
+	var bodies []string
+	for _, r := range exp.records {
+		bodies = append(bodies, r.Body().(string))
+	}
+	assert.Equal(t, []string{
+		"2026-12-15T13:12:00Z INFO shipped order 42",
+		"link done",
+		"no colour [2m here",
+	}, bodies)
+}
+
+// A coloured line the parser left unknown takes the level its stored, uncoloured text
+// shows. A level the parser found, and a line without colour, are kept.
+func TestOtelLogEmitterLevelAfterANSIStrip(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		level    logparser.Level
+		msg      string
+		text     string
+		severity otelLogs.SeverityNumber
+	}{
+		{"coloured error word", logparser.LevelUnknown, "\x1b[31mERROR\x1b[0m boom", "error", otelLogs.ERROR},
+		{"coloured warning word", logparser.LevelUnknown, "2026-12-23T03:31:03Z \x1b[33mWRN\x1b[0m slow request", "warning", otelLogs.WARN},
+		{"coloured, no level word", logparser.LevelUnknown, "\x1b[2mGET /health 200\x1b[0m", "unknown", otelLogs.UNSPECIFIED},
+		{"no colour", logparser.LevelUnknown, "request failed: ERROR boom", "unknown", otelLogs.UNSPECIFIED},
+		{"level from the parser", logparser.LevelInfo, "\x1b[32mINFO\x1b[0m ERROR count is 0", "info", otelLogs.INFO},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			exp := withMemExporter(t, "node-a")
+			OtelLogEmitter("/system.slice/shipping.service", nil, nil)(time.Now(), c.level, "", c.msg, nil, "", 0)
+			require.Len(t, exp.records, 1)
+			r := exp.records[0]
+			require.NotNil(t, r.SeverityText())
+			require.NotNil(t, r.SeverityNumber())
+			assert.Equal(t, c.text, *r.SeverityText())
+			assert.Equal(t, c.severity, *r.SeverityNumber())
+		})
+	}
+}
+
+type ownersAnswer struct {
+	owners   []common.PodOwner
+	complete bool
+}
+
+// ownersInTurn gives each lookup the next answer, then the last one again, and
+// records whether each was limited to the cache.
+func ownersInTurn(cacheOnly *[]bool, answers ...ownersAnswer) func(bool) ([]common.PodOwner, bool) {
+	return func(c bool) ([]common.PodOwner, bool) {
+		a := answers[min(len(*cacheOnly), len(answers)-1)]
+		*cacheOnly = append(*cacheOnly, c)
+		return a.owners, a.complete
+	}
+}
+
+// The owners are looked up when the parser starts, from the cache only: a Job and
+// its pod can be deleted before the first record. A complete answer is final, so
+// the last lines keep the Job's name once nothing can be looked up any more.
+func TestOtelLogEmitterLooksUpOwnersFirst(t *testing.T) {
+	exp := withMemExporter(t, "node-a")
+	var lookups []bool
+	k := &K8sContainer{Namespace: "shop", Pod: "shortjob-01-dr85h", Container: "c", Owners: ownersInTurn(&lookups,
+		ownersAnswer{[]common.PodOwner{{Kind: "Job", Name: "shortjob-01"}}, true},
+		ownersAnswer{nil, false}, // the pod is gone
+	)}
+	emit := OtelLogEmitter("/k8s/shop/shortjob-01-dr85h/c", k, nil)
+	assert.Equal(t, []bool{true}, lookups, "before any record, from the cache")
+
+	emit(time.Now(), logparser.LevelInfo, "", "done", nil, "", 0)
+	k.resource(nil, time.Now().Add(time.Hour))
+	assert.Equal(t, []bool{true}, lookups, "a complete answer is final")
+
+	require.Len(t, exp.records, 1)
+	res := attrMap(exp.records[0].Resource().Attributes())
+	assert.Equal(t, []string{"shortjob-01"}, res["k8s.job.name"])
+	assert.Equal(t, []string{"shortjob-01-dr85h"}, res["k8s.pod.name"])
+}
+
+// An incomplete answer is asked again at the first record, then every
+// ownerRefresh. It adds owners and never takes one away.
+func TestK8sContainerOwnersAreLookedUpAgain(t *testing.T) {
+	job := common.PodOwner{Kind: "Job", Name: "nightly-29836288"}
+	cronJob := common.PodOwner{Kind: "CronJob", Name: "nightly"}
+	var lookups []bool
+	k := &K8sContainer{Namespace: "shop", Pod: "nightly-29836288-x2x9q", Container: "c", Owners: ownersInTurn(&lookups,
+		ownersAnswer{nil, false}, // the pod is not in the cache
+		ownersAnswer{[]common.PodOwner{job}, false},
+		ownersAnswer{nil, false},
+		ownersAnswer{[]common.PodOwner{job, cronJob}, false},
+		ownersAnswer{[]common.PodOwner{job, cronJob}, true},
+	)}
+	base := []attribute.KeyValue{attribute.String("container.id", "/k8s/shop/nightly-29836288-x2x9q/c")}
 	t0 := time.Date(2026, 10, 19, 10, 0, 0, 0, time.UTC)
+	k.lookUpOwners(true)
 
 	first := k.resource(base, t0)
-	assert.NotContains(t, attrMap(first.Attributes()), "k8s.deployment.name")
-	assert.Same(t, first, k.resource(base, t0.Add(30*time.Second)), "still cached")
-	assert.Equal(t, 1, calls)
+	assert.Equal(t, []bool{true, false}, lookups, "the first record asks again, with the API server")
+	res := attrMap(first.Attributes())
+	assert.Equal(t, []string{"nightly-29836288"}, res["k8s.job.name"])
+	assert.NotContains(t, res, "k8s.cronjob.name")
 
-	refreshed := k.resource(base, t0.Add(ownerRefresh))
-	assert.Equal(t, 2, calls)
-	assert.NotSame(t, first, refreshed, "rebuilt: the owner changed")
-	res := attrMap(refreshed.Attributes())
-	assert.Equal(t, []string{"checkout"}, res["k8s.deployment.name"])
-	assert.Equal(t, []string{"checkout-7d9f8b6c4-x2x9q"}, res["k8s.pod.name"])
-	assert.Equal(t, []string{"/k8s/shop/checkout-7d9f8b6c4-x2x9q/c"}, res["container.id"])
+	assert.Same(t, first, k.resource(base, t0.Add(30*time.Second)))
+	assert.Len(t, lookups, 2, "not before ownerRefresh")
+	assert.Same(t, first, k.resource(base, t0.Add(ownerRefresh)), "finding nothing keeps the Job")
+	assert.Len(t, lookups, 3)
 
-	assert.Same(t, refreshed, k.resource(base, t0.Add(2*ownerRefresh)), "the same owner: not rebuilt")
-	assert.Equal(t, 3, calls)
+	more := k.resource(base, t0.Add(2*ownerRefresh))
+	res = attrMap(more.Attributes())
+	assert.Equal(t, []string{"nightly-29836288"}, res["k8s.job.name"])
+	assert.Equal(t, []string{"nightly"}, res["k8s.cronjob.name"])
+	assert.Equal(t, []string{"nightly-29836288-x2x9q"}, res["k8s.pod.name"])
+	assert.Equal(t, []string{"/k8s/shop/nightly-29836288-x2x9q/c"}, res["container.id"])
 
-	for kind, key := range map[string]string{
-		"StatefulSet": "k8s.statefulset.name", "DaemonSet": "k8s.daemonset.name",
-		"CronJob": "k8s.cronjob.name",
+	k.resource(base, t0.Add(3*ownerRefresh))
+	k.resource(base, t0.Add(4*ownerRefresh))
+	assert.Len(t, lookups, 5, "complete: not looked up again")
+}
+
+// Every owner with an attribute log queries read sets it, whatever owns it in
+// turn; other kinds set none. Of two owners of one kind, the nearest to the pod is
+// sent.
+func TestK8sContainerOwnerAttributes(t *testing.T) {
+	for _, c := range []struct {
+		owners []common.PodOwner
+		want   map[string][]string
+	}{
+		{[]common.PodOwner{{Kind: "Job", Name: "j"}}, map[string][]string{"k8s.job.name": {"j"}}},
+		{[]common.PodOwner{{Kind: "DaemonSet", Name: "d"}}, map[string][]string{"k8s.daemonset.name": {"d"}}},
+		{[]common.PodOwner{{Kind: "Job", Name: "j-1"}, {Kind: "CronJob", Name: "j"}}, map[string][]string{"k8s.job.name": {"j-1"}, "k8s.cronjob.name": {"j"}}},
+		{[]common.PodOwner{{Kind: "StatefulSet", Name: "search-es"}, {Kind: "Elasticsearch", Name: "search"}}, map[string][]string{"k8s.statefulset.name": {"search-es"}}},
+		{[]common.PodOwner{{Kind: "ReplicaSet", Name: "web-7d9f8b6c4"}, {Kind: "Deployment", Name: "web"}}, map[string][]string{"k8s.deployment.name": {"web"}}},
+		{[]common.PodOwner{{Kind: "ReplicaSet", Name: "a"}, {Kind: "Deployment", Name: "b"}, {Kind: "Deployment", Name: "c"}}, map[string][]string{"k8s.deployment.name": {"b"}}},
+		{[]common.PodOwner{{Kind: "ReplicaSet", Name: "web-7d9f8b6c4"}, {Kind: "Rollout", Name: "web"}}, map[string][]string{}},
+		{[]common.PodOwner{{Kind: "Job"}}, map[string][]string{}},
+		{nil, map[string][]string{}},
 	} {
-		k := &K8sContainer{Owner: func() common.Workload { return common.Workload{Name: "w", Kind: kind} }}
-		assert.Equal(t, []string{"w"}, attrMap(k.resource(nil, t0).Attributes())[key], kind)
-	}
-	for _, kind := range []string{"Job", "Rollout", "pod", ""} {
-		k := &K8sContainer{Owner: func() common.Workload { return common.Workload{Name: "w", Kind: kind} }}
-		for key := range attrMap(k.resource(nil, t0).Attributes()) {
-			assert.NotRegexp(t, `^k8s\.(deployment|statefulset|daemonset|cronjob|job|rollout|replicaset)\.name$`, key, kind)
+		k := &K8sContainer{Owners: func(bool) ([]common.PodOwner, bool) { return c.owners, true }}
+		got := map[string][]string{}
+		for key, v := range attrMap(k.resource(nil, time.Now()).Attributes()) {
+			if key != "k8s.namespace.name" && key != "k8s.pod.name" && key != "k8s.container.name" && key != "k8s.node.name" {
+				got[key] = v
+			}
 		}
+		assert.Equal(t, c.want, got, "%v", c.owners)
 	}
 }

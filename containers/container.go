@@ -2120,7 +2120,9 @@ func (c *Container) logsK8sContainer() *logs.K8sContainer {
 	namespace := c.metadata.labels["io.kubernetes.pod.namespace"]
 	k := &logs.K8sContainer{Namespace: namespace, Pod: pod, Container: c.metadata.labels["io.kubernetes.container.name"]}
 	if c.ip_resolver != nil {
-		k.Owner = func() common.Workload { return c.ip_resolver.ResolvePodOwner(pod, namespace) }
+		k.Owners = func(cacheOnly bool) ([]common.PodOwner, bool) {
+			return c.ip_resolver.ResolvePodOwnerChain(pod, namespace, cacheOnly)
+		}
 	}
 	return k
 }
@@ -2155,7 +2157,7 @@ func (c *Container) runLogParser(logPath string) {
 			klog.Warningln(err)
 			return
 		}
-		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), reader.Source()), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg)
+		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), reader.Source()), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg, logs.ParserOptions()...)
 		klog.InfoS("started logparser for container", c.id, "log", logPath)
 		klog.InfoS("started varlog logparser", "cg", c.cgroup.Id, "log", logPath)
 		c.logParsers[logPath] = &LogParser{parser: parser, stop: reader.Stop}
@@ -2169,7 +2171,7 @@ func (c *Container) runLogParser(logPath string) {
 			klog.Warningln(err)
 			return
 		}
-		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), nil), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg)
+		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), nil), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg, logs.ParserOptions()...)
 		stop := func() {
 			JournaldUnsubscribe(c.metadata.systemd.Unit)
 		}
@@ -2191,7 +2193,7 @@ func (c *Container) runLogParser(logPath string) {
 			klog.Warningln(err)
 			return
 		}
-		parser := logparser.NewParser(ch, c.metadata.logDecoder, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), reader.Source()), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg)
+		parser := logparser.NewParser(ch, c.metadata.logDecoder, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), reader.Source()), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg, logs.ParserOptions()...)
 		klog.InfoS("started logparser for container", c.id, "log", c.metadata.logPath)
 		klog.InfoS("started container logparser", "cg", c.cgroup.Id)
 		c.logParsers["stdout/stderr"] = &LogParser{parser: parser, stop: reader.Stop}

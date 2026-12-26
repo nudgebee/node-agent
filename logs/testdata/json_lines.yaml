@@ -1,0 +1,104 @@
+# JSON log lines and the `| json` queries over them, checked on a real ClickHouse and a
+# real Loki by json_lines_ch_test.go.
+#
+# A line is what an app writes. body, severity_number and attributes are the record
+# node-agent sends for it; node-agent's emitter test reads its own copy of this file, so
+# change both. The body is the raw line unless the line sets one.
+lines:
+  - id: payment
+    line: '{"level":"error","msg":"payment failed","user":{"id":"42"},"http-status":500}'
+    severity_number: 17
+  - id: flat
+    line: '{"msg":"flat","user.transaction_id":"tx-1"}'
+  - id: nested
+    line: '{"msg":"nested","user_transaction":{"id":"tx-2"}}'
+  - id: nested2
+    line: '{"msg":"nested2","http":{"status":503}}'
+  - id: time
+    line: '{"msg":"time","ts":"2026-12-17T10:00:00Z"}'
+  - id: esc
+    line: '{"msg":"esc","url":"/a?x=1&y=2","q":"a=b"}'
+  - id: esc2
+    line: '{"msg":"esc2","q":"a&b","p":"x\/y"}'
+  - id: unicode
+    line: '{"msg":"unicode","city":"Zürich"}'
+  - id: types
+    line: '{"msg":"types","tags.x":["a"],"gone.x":null,"ok":true}'
+  - id: clash
+    line: '{"msg":"clash","service.name":"svc-a"}'
+  - id: digit
+    line: '{"msg":"digit","9x.y":"d"}'
+  - id: digit2
+    line: '{"msg":"digit2","9x":{"z":"d"}}'
+  - id: digit3
+    line: '{"msg":"digit3",".9x.w":"d"}'
+  - id: under
+    line: '{"msg":"under","user":{"_id":"u-1"},"_meta":{"id":"m-1"}}'
+  - id: num
+    line: '{"msg":"num","price":1.50}'
+  - id: gap
+    line: '{"msg":"gap","req":{"headers":{"x-request-id":"rq-9"}}}'
+  - id: gap2
+    line: '{"msg":"gap2","k8s.pod":{"name":"web"}}'
+  - id: get
+    line: '{"msg":"served","method":"GET","code":200}'
+  - id: plain
+    line: 'plain text line'
+
+  # Records Loki has no line for: an OTel SDK's, whose sender kept the fields apart from
+  # the message, and one an older node-agent sent.
+  - id: sdk
+    sender: sdk
+    body: 'payment failed'
+    severity_number: 17
+    attributes: {user.id: '42', order-no: 'A 7'}
+  - id: old_agent
+    sender: old-agent
+    body: 'served'
+    severity_number: 9
+    attributes: {pattern.hash: 'abc', log.iostream: 'stdout', user.id: '77'}
+
+# want lists the ids both stores return. loki and clickhouse replace it for a documented
+# difference, and extra lists the ids only ClickHouse holds.
+queries:
+  - {q: '| json | user_id="42"', want: [payment], extra: [sdk]}
+  - {q: '| json | user_id="77"', want: [], extra: [old_agent]}
+  - {q: '| json | order_no="A 7"', want: [], extra: [sdk]}
+  - {q: '| json | http_status >= 500', want: [payment, nested2]}
+  - {q: '| json | http_status="503"', want: [nested2]}
+  - {q: '| json | msg="payment failed"', want: [payment]}
+  - {q: '| json | user_transaction_id="tx-1"', want: [flat]}
+  - {q: '| json | user_transaction_id=~"tx-.*"', want: [flat, nested]}
+  - {q: '| json | user_id="42" or user_transaction_id=~"tx-1"', want: [payment, flat], extra: [sdk]}
+  - {q: '| json | ts="2026-12-17T10:00:00Z"', want: [time]}
+  - {q: '| json | url="/a?x=1&y=2"', want: [esc]}
+  - {q: '| json | q="a=b"', want: [esc]}
+  - {q: '| json | q="a&b"', want: [esc2]}
+  - {q: '| json | p="x/y"', want: [esc2]}
+  - {q: '| json | city="Zürich"', want: [unicode]}
+  - {q: '| json | tags_x=~".+"', want: []}
+  - {q: '| json | gone_x=~".+"', want: []}
+  - {q: '| json | ok="true"', want: [types]}
+  - {q: '| json | service_name_extracted="svc-a"', want: [clash]}
+  - {q: '| json | _9x_y="d"', want: [digit]}
+  - {q: '| json | _9x_z="d"', want: [digit2]}
+  - {q: '| json | _9x_w="d"', want: [digit3]}
+  - {q: '| json | user__id="u-1"', want: [under]}
+  - {q: '| json | _meta_id="m-1"', want: [under]}
+  - {q: '|= "GET" | json | method="GET"', want: [get]}
+  - {q: '| json | code="200"', want: [get]}
+  - {q: '| json | __error__!=""', want: [plain], extra: [sdk, old_agent]}
+  - {q: '| json | __error__="" | user_id="42"', want: [payment]}
+  # Documented differences.
+  - q: '| json | price="1.50"'
+    want: [num]
+    clickhouse: []
+    why: ClickHouse renders a number its own way (1.5)
+  - q: '| json | req_headers_x_request_id="rq-9"'
+    want: [gap]
+    clickhouse: []
+    why: a nested path is found only when each key is letters, digits and underscores
+  - q: '| json | k8s_pod_name="web"'
+    want: [gap2]
+    clickhouse: []
+    why: a nested path is found only when each key is letters, digits and underscores

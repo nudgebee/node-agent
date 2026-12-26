@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,49 +33,63 @@ var (
 	nodeName string
 )
 
-// ownerRefresh is how long a container's records reuse its pod's resolved owner.
-// The owner can resolve late: a pod the resolver has not indexed yet is looked up
-// through the API server, which reports it as the pod itself (kind pod) when that
-// call fails, and a CronJob's pod whose Job is not cached yet resolves to the Job.
-// So the owner is looked up again rather than kept for the container's lifetime.
+// ownerRefresh is how often a container whose pod's owners are not all known looks
+// them up again. They can resolve late: the resolver may not have indexed the pod
+// yet, or a CronJob's pod may be known before its Job.
 const ownerRefresh = time.Minute
 
 // K8sContainer labels a Kubernetes container's records with the attributes log
 // queries filter on: k8s.namespace.name, k8s.pod.name, k8s.container.name,
-// k8s.node.name and the top-level owner's k8s.<kind>.name.
+// k8s.node.name and k8s.<kind>.name of the pod's owners.
 type K8sContainer struct {
 	Namespace string
 	Pod       string
 	Container string
-	// Owner resolves the pod's top-level owner; nil means none is known.
-	Owner func() common.Workload
+	// Owners returns the pod's owners, its controller first; nil means none can be
+	// known. complete means a later call returns nothing more. With cacheOnly it
+	// must not wait for the API server.
+	Owners func(cacheOnly bool) (owners []common.PodOwner, complete bool)
 
-	owner   common.Workload
-	ownerAt time.Time
-	res     *resource.Resource
+	owners         []common.PodOwner
+	ownersComplete bool
+	ownersAt       time.Time
+	res            *resource.Resource
 }
 
 // ownerAttrKeys are the owner kinds with a semantic-convention attribute that log
-// queries read as the workload. Any other owner (ReplicaSet, Rollout, a bare pod)
-// sets none, and queries fall back to the pod name. So does a Job: the resolver
-// reports a standalone Job (AGGREGATE_EPHEMERAL_WORKLOADS) under an aggregated
-// name, which k8s.job.name must not carry.
+// queries read as the workload. Any other owner (ReplicaSet, Rollout, an
+// operator's custom object) sets none; with no owner in this list, queries fall
+// back to the pod name.
 var ownerAttrKeys = map[string]attribute.Key{
 	"Deployment":  semconv.K8SDeploymentNameKey,
 	"StatefulSet": semconv.K8SStatefulSetNameKey,
 	"DaemonSet":   semconv.K8SDaemonSetNameKey,
 	"CronJob":     semconv.K8SCronJobNameKey,
+	"Job":         semconv.K8SJobNameKey,
+}
+
+// lookUpOwners asks for the pod's owners until the answer is complete, which is
+// then final: owners don't change while a container runs, and a finished Job's pod
+// can be gone before its last lines are sent. An incomplete answer only ever adds
+// owners.
+func (k *K8sContainer) lookUpOwners(cacheOnly bool) {
+	if k.Owners == nil || k.ownersComplete {
+		return
+	}
+	owners, complete := k.Owners(cacheOnly)
+	if complete || len(owners) > len(k.owners) {
+		k.owners, k.res = owners, nil
+	}
+	k.ownersComplete = complete
 }
 
 // resource is the resource of a record emitted at now: base plus the Kubernetes
-// attributes. It is built once, and again only when the pod's resolved owner changes.
+// attributes. It is built once, and again only when more owners become known.
 // Called from the container's parser goroutine only.
 func (k *K8sContainer) resource(base []attribute.KeyValue, now time.Time) *resource.Resource {
-	if k.Owner != nil && now.Sub(k.ownerAt) >= ownerRefresh {
-		if owner := k.Owner(); owner != k.owner {
-			k.owner, k.res = owner, nil
-		}
-		k.ownerAt = now
+	if now.Sub(k.ownersAt) >= ownerRefresh {
+		k.lookUpOwners(false)
+		k.ownersAt = now
 	}
 	if k.res != nil {
 		return k.res
@@ -87,8 +102,12 @@ func (k *K8sContainer) resource(base []attribute.KeyValue, now time.Time) *resou
 	if nodeName != "" {
 		attrs = append(attrs, semconv.K8SNodeName(nodeName))
 	}
-	if key, ok := ownerAttrKeys[k.owner.Kind]; ok && k.owner.Name != "" {
-		attrs = append(attrs, key.String(k.owner.Name))
+	// From the top down: the last value of a repeated key is kept, so of two owners
+	// of one kind (a circular chain) the one nearest the pod is.
+	for _, owner := range slices.Backward(k.owners) {
+		if key, ok := ownerAttrKeys[owner.Kind]; ok && owner.Name != "" {
+			attrs = append(attrs, key.String(owner.Name))
+		}
 	}
 	k.res = resource.NewSchemaless(attrs...)
 	return k.res
@@ -266,11 +285,31 @@ const patternHashKey = "pattern.hash"
 // was written to ("stdout" / "stderr").
 const logIostreamKey = attribute.Key("log.iostream")
 
+// ParserOptions are the options every container's log parser is made with. A JSON line
+// is exported as it was written, so a query can read its fields under their own names,
+// as it would from Loki.
+func ParserOptions() []logparser.Option {
+	if *flags.LogsJsonFieldsAsAttributes {
+		return nil
+	}
+	return []logparser.Option{logparser.WithRawBody()}
+}
+
+// logRecordAttrs returns a record's attributes and the trace context its line carries.
+// The line's own fields stay in its body, and are attributes too only with
+// logs-json-fields-as-attributes.
 func logRecordAttrs(patternHash string, attributes map[string]string) ([]attribute.KeyValue, *trace.TraceID, *trace.SpanID) {
 	var traceId *trace.TraceID
 	var spanId *trace.SpanID
 	var spanIdAttr string
-	attrs := make([]attribute.KeyValue, 0, len(attributes)+1)
+	// By default the body is the raw line, so its fields are not copied here:
+	// only the pattern hash, and log.iostream, which the caller appends.
+	keep := *flags.LogsJsonFieldsAsAttributes
+	n := 2
+	if keep {
+		n = len(attributes) + 2
+	}
+	attrs := make([]attribute.KeyValue, 0, n)
 	attrs = append(attrs, attribute.Key(patternHashKey).String(patternHash))
 	for k, v := range attributes {
 		if k == patternHashKey { // the agent's own; a duplicate key would hide it
@@ -292,10 +331,14 @@ func logRecordAttrs(patternHash string, attributes map[string]string) ([]attribu
 				}
 			}
 		}
-		attrs = append(attrs, attribute.Key(k).String(v))
+		if keep {
+			attrs = append(attrs, attribute.Key(k).String(v))
+		}
 	}
 	if spanId != nil && traceId == nil { // a span id means nothing without its trace
-		attrs = append(attrs, attribute.Key(spanIdAttr).String(attributes[spanIdAttr]))
+		if keep {
+			attrs = append(attrs, attribute.Key(spanIdAttr).String(attributes[spanIdAttr]))
+		}
 		spanId = nil
 	}
 	return attrs, traceId, spanId
@@ -350,9 +393,23 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 		semconv.ServiceName(common.ContainerIdToOtelServiceName(containerId)),
 		semconv.ContainerID(containerId),
 	}
+	if k8s != nil {
+		// Now rather than at the first record, which comes at least a second after its
+		// line: a short Job and its pod can be deleted by then. Only from the cache,
+		// because the registry's lock is held here. The first record asks again if
+		// this did not find everything.
+		k8s.lookUpOwners(true)
+	}
 	// Outside Kubernetes, every record has the same resource.
 	res := resource.NewSchemaless(base...)
 	return func(ts time.Time, level logparser.Level, patternHash string, msg string, attributes map[string]string, stream string, offset int64) {
+		body := stripANSI(msg)
+		// The parser reads the line as written, so a coloured level word
+		// (ESC[31mERROR ESC[0m) is not one to it. The stored line has no colour:
+		// guess again from that, so the record's severity says what the line shows.
+		if level == logparser.LevelUnknown && body != msg {
+			level = logparser.GuessLevel(body)
+		}
 		severityText := level.String()
 		severityNumber := otelLogs.UNSPECIFIED
 		switch level {
@@ -388,7 +445,7 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 			SpanId:            spanId,
 			SeverityText:      &severityText,
 			SeverityNumber:    &severityNumber,
-			Body:              &msg,
+			Body:              &body,
 			Resource:          res, // schemaless, so merging it into the provider's never fails and drops the record
 			Attributes:        &attrs,
 		})
@@ -398,4 +455,19 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 		}
 		dlv.emit(src, offset, len(msg), func() { otelLogger.Emit(record) })
 	}
+}
+
+// ansiEscape matches a terminal escape sequence: a CSI one such as the colour
+// codes ESC[2m … ESC[0m that coloured loggers write, an OSC one (a hyperlink or
+// a window title), or a two-byte one (ESC and one of @ to Z, \ ] ^ _).
+var ansiEscape = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\\]^_])`)
+
+// stripANSI removes terminal escape sequences from a log message, which the
+// log screens would otherwise show as raw text ([2m…[0m). The text they wrap
+// stays.
+func stripANSI(msg string) string {
+	if !strings.Contains(msg, "\x1b") {
+		return msg
+	}
+	return ansiEscape.ReplaceAllString(msg, "")
 }
