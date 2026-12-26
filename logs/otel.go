@@ -403,6 +403,13 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 	// Outside Kubernetes, every record has the same resource.
 	res := resource.NewSchemaless(base...)
 	return func(ts time.Time, level logparser.Level, patternHash string, msg string, attributes map[string]string, stream string, offset int64) {
+		body := stripANSI(msg)
+		// The parser reads the line as written, so a coloured level word
+		// (ESC[31mERROR ESC[0m) is not one to it. The stored line has no colour:
+		// guess again from that, so the record's severity says what the line shows.
+		if level == logparser.LevelUnknown && body != msg {
+			level = logparser.GuessLevel(body)
+		}
 		severityText := level.String()
 		severityNumber := otelLogs.UNSPECIFIED
 		switch level {
@@ -431,7 +438,6 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 			res = k8s.resource(base, now)
 		}
 
-		body := stripANSI(msg)
 		record := otelLogs.NewLogRecord(otelLogs.LogRecordConfig{
 			Timestamp:         &ts,
 			ObservedTimestamp: now,
