@@ -7,7 +7,7 @@ require (
 	github.com/agoda-com/opentelemetry-logs-go v0.6.0
 	github.com/cilium/cilium v1.17.17
 	github.com/cilium/ebpf v0.20.0
-	github.com/coreos/go-systemd/v22 v22.7.0
+	github.com/coreos/go-systemd/v22 v22.8.0
 	github.com/florianl/go-conntrack v0.7.0
 	github.com/go-kit/log v0.2.1
 	github.com/godbus/dbus/v5 v5.2.4
