@@ -109,6 +109,11 @@ func (r *VMIPResolver) ResolvePodOwner(podName string, podNamespace string) Work
 	return Workload{Name: podName, Namespace: podNamespace, Kind: "Pod"}
 }
 
+// ResolvePodOwnerChain is never reached on a VM either: there are no pods.
+func (r *VMIPResolver) ResolvePodOwnerChain(string, string, bool) ([]PodOwner, bool) {
+	return nil, true
+}
+
 func (r *VMIPResolver) refreshLocalIPs() {
 	ips, err := r.listLocalIPs()
 	if err != nil {

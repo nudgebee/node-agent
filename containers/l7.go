@@ -7,6 +7,7 @@ import (
 
 	"github.com/coroot/coroot-node-agent/common"
 	"github.com/coroot/coroot-node-agent/ebpftracer/l7"
+	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/klog/v2"
 )
@@ -64,7 +65,18 @@ type L7Stats struct {
 	latency         map[l7.Protocol]*prometheus.HistogramVec
 	initialized     map[l7.Protocol]bool
 	promConstLabels prometheus.Labels // container_id, app_id, machine_id, system_uuid, az, region
+
+	// DNS domain label values in use; at most --max-fqdns-per-container.
+	seenFQDNs map[string]struct{}
+
+	// HTTP request series by path, admitted per destination and deleted once idle.
+	httpPaths     *common.HTTPPathSeries
+	pathCapLogged bool
 }
+
+// fqdnOverflowLabel is the domain label of DNS requests for domains beyond
+// the first --max-fqdns-per-container seen in a container.
+const fqdnOverflowLabel = "~other"
 
 func NewL7Stats(constLabels prometheus.Labels) L7Stats {
 	return L7Stats{
@@ -72,7 +84,57 @@ func NewL7Stats(constLabels prometheus.Labels) L7Stats {
 		latency:         make(map[l7.Protocol]*prometheus.HistogramVec),
 		initialized:     make(map[l7.Protocol]bool),
 		promConstLabels: constLabels,
+		seenFQDNs:       make(map[string]struct{}),
+		httpPaths:       common.NewHTTPPathSeries(*flags.MaxHTTPPathsPerDestination, fqdnOverflowLabel),
 	}
+}
+
+// logPathCap logs, once per container, that a destination reached
+// --max-http-paths-per-destination.
+func (s *L7Stats) logPathCap(destination string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.pathCapLogged {
+		return
+	}
+	s.pathCapLogged = true
+	klog.Infof("container %s: destination %s reached %d HTTP paths, new paths are counted under %s",
+		s.promConstLabels["container_id"], destination, *flags.MaxHTTPPathsPerDestination, fqdnOverflowLabel)
+}
+
+// EvictIdleHTTP deletes HTTP request series not seen for ttl.
+// Nothing else deletes them: a path requested once was exported until the
+// container or the agent restarted.
+func (s *L7Stats) EvictIdleHTTP(now time.Time, ttl time.Duration) {
+	s.mu.RLock()
+	counter := s.requests[l7.ProtocolHTTP]
+	s.mu.RUnlock()
+	if counter == nil {
+		return
+	}
+	s.httpPaths.Evict(now, ttl, func(labelValues []string) {
+		counter.DeleteLabelValues(labelValues...)
+	})
+}
+
+// dnsDomainLabel returns fqdn while the container has seen fewer than
+// --max-fqdns-per-container distinct domains, and fqdnOverflowLabel for any
+// new domain after that: a process resolving many unique names (crawlers,
+// per-tenant hostnames) would otherwise create series without bound.
+func (s *L7Stats) dnsDomainLabel(fqdn string) string {
+	if fqdn == "" {
+		return fqdn
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, ok := s.seenFQDNs[fqdn]; ok {
+		return fqdn
+	}
+	if len(s.seenFQDNs) >= *flags.MaxFQDNsPerContainer {
+		return fqdnOverflowLabel
+	}
+	s.seenFQDNs[fqdn] = struct{}{}
+	return fqdn
 }
 
 func (s *L7Stats) observe(protocol l7.Protocol, status, method, path string, duration time.Duration, key common.DestinationKey, srcWorkload common.Workload, r *l7.RequestData, traceId string) {
@@ -110,6 +172,17 @@ func (s *L7Stats) observe(protocol l7.Protocol, status, method, path string, dur
 		labelInterner.intern(actualDestWorkload.Namespace),
 	}
 
+	var dnsRequestType, dnsDomain string
+	if metricsProtocol == l7.ProtocolDNS {
+		var domain string
+		dnsRequestType, domain, _ = l7.ParseDns(r.Payload)
+		domain = common.NormalizeFQDN(domain, dnsRequestType)
+		if status == "nxdomain" {
+			domain = common.CollapseSearchPath(domain)
+		}
+		dnsDomain = s.dnsDomainLabel(domain)
+	}
+
 	// Protocol-specific labels for counters (keep all labels including path for HTTP)
 	counterLabelValues := make([]string, len(labelValues))
 	copy(counterLabelValues, labelValues)
@@ -118,15 +191,23 @@ func (s *L7Stats) observe(protocol l7.Protocol, status, method, path string, dur
 	case l7.ProtocolRabbitmq, l7.ProtocolNats:
 		counterLabelValues = append(counterLabelValues, labelInterner.intern(method))
 	case l7.ProtocolHTTP:
-		if ValidUtf8([]byte(path)) {
-			counterLabelValues = append(counterLabelValues, labelInterner.intern(common.NormalizeHTTPPath(path)))
-		} else {
-			counterLabelValues = append(counterLabelValues, "")
+		normalized := ""
+		if utf8.ValidString(path) {
+			normalized = common.NormalizeHTTPPath(path)
 		}
-		counterLabelValues = append(counterLabelValues, labelInterner.intern(method))
+		destination := destWorkload.Namespace + "/" + destWorkload.Name
+		if destWorkload.Name == "" {
+			destination = key.DestinationLabelValue()
+		}
+		var full bool
+		counterLabelValues, full = s.httpPaths.Observe(destination, normalized, time.Now(), func(pathLabel string) []string {
+			return append(counterLabelValues, labelInterner.intern(pathLabel), labelInterner.intern(method))
+		})
+		if full {
+			s.logPathCap(destination)
+		}
 	case l7.ProtocolDNS:
-		requestType, domain, _ := l7.ParseDns(r.Payload)
-		counterLabelValues = append(counterLabelValues, labelInterner.intern(requestType), labelInterner.intern(common.NormalizeFQDN(domain, requestType)))
+		counterLabelValues = append(counterLabelValues, labelInterner.intern(dnsRequestType), labelInterner.intern(dnsDomain))
 	}
 
 	// Protocol-specific labels for histograms (exclude path and method for HTTP, use grouped status to reduce cardinality)
@@ -137,8 +218,7 @@ func (s *L7Stats) observe(protocol l7.Protocol, status, method, path string, dur
 
 	switch metricsProtocol {
 	case l7.ProtocolDNS:
-		requestType, domain, _ := l7.ParseDns(r.Payload)
-		histogramLabelValues = append(histogramLabelValues, labelInterner.intern(requestType), labelInterner.intern(common.NormalizeFQDN(domain, requestType)))
+		histogramLabelValues = append(histogramLabelValues, labelInterner.intern(dnsRequestType))
 	}
 
 	// Map reads are safe after ensureInitialized — the protocol entry exists.
@@ -228,10 +308,13 @@ func (s *L7Stats) ensureInitialized(protocol l7.Protocol) {
 	histogramLabels := make([]string, len(baseLabels))
 	copy(histogramLabels, baseLabels)
 
-	// For DNS only, add extra labels to histogram (exclude path and method for HTTP to reduce cardinality)
+	// The histogram leaves out the counter's high-cardinality labels: each
+	// value costs 14 histogram series (12 buckets, sum, count) against 1 on
+	// the counter. HTTP drops path and method; DNS drops domain, which stays
+	// on the counter.
 	switch metricsProtocol {
 	case l7.ProtocolDNS:
-		histogramLabels = append(histogramLabels, "request_type", "domain")
+		histogramLabels = append(histogramLabels, "request_type")
 	}
 
 	if hOpts, exists := L7Latency[metricsProtocol]; exists {

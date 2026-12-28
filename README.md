@@ -8,7 +8,8 @@ A per-node observability agent for Kubernetes and Linux hosts. The agent
 gathers container and host metrics, logs, and L7 traffic using eBPF and
 exposes them in Prometheus format.
 
-Minimum Linux kernel: **5.1** (eBPF CO-RE).
+Minimum Linux kernel: **5.8** (L7 events use a BPF ring buffer), or a distribution kernel that backports BPF ring buffers, such as RHEL 8 (4.18).
+The kernel must also be built with `CONFIG_BPF_EVENTS=y` (kprobe and tracepoint BPF programs); some embedded and vendor kernels disable it.
 
 > This project is a fork of
 > [coroot/coroot-node-agent](https://github.com/coroot/coroot-node-agent)
@@ -92,6 +93,8 @@ Prometheus scrape it), and keeps its
 buffered data in `/var/lib/nudgebee-node-agent`. It is limited to
 `MEMORY_MAX=1G` and `CPU_QUOTA=100%` (one core); pass either variable to
 change the limit.
+
+To install on many hosts at once, see [installing on a fleet](docs/fleet-install.md).
 
 Kubernetes is not required. With no Kubernetes API available, the agent
 names connections by systemd unit, container, host and DNS name instead

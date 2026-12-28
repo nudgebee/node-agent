@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -16,6 +17,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/features"
 
 	"github.com/coroot/coroot-node-agent/common"
 	"github.com/coroot/coroot-node-agent/containers"
@@ -164,6 +168,10 @@ func main() {
 	flag.Set("logtostderr", "false")
 	flag.Set("alsologtostderr", "false")
 	flag.Set("stderrthreshold", "FATAL")
+	// SetOutput gives every severity the same writer, and klog writes a
+	// message to its own severity's writer and every lower one's: without
+	// one_output each warning was logged twice and each error three times.
+	flag.Set("one_output", "true")
 	klog.SetOutput(&RateLimitedLogOutput{limiter: rate.NewLimiter(rate.Limit(*flags.LogPerSecond), *flags.LogBurst)})
 
 	klog.Infoln("agent version:", version)
@@ -189,8 +197,19 @@ func main() {
 		klog.Exitln(err)
 	}
 
-	if !common.GetKernelVersion().GreaterOrEqual(common.NewVersion(4, 16, 0)) {
-		klog.Exitln("the minimum Linux kernel version required is 4.16 or later")
+	// L7 events go through a BPF ring buffer (BPF_MAP_TYPE_RINGBUF), which
+	// every program variant uses: without it the programs fail to load
+	// further on, with a less clear error. Probe for the map type rather than
+	// checking for 5.8: RHEL 8 kernels (4.18) backport it. Kernels before
+	// 5.11 charge the probe's map to RLIMIT_MEMLOCK, so raise it first, as the
+	// tracer does before loading. Only a definite "not supported" is fatal:
+	// any other probe error (missing privileges) is left for the program
+	// loader to report.
+	_ = unix.Setrlimit(unix.RLIMIT_MEMLOCK, &unix.Rlimit{Cur: unix.RLIM_INFINITY, Max: unix.RLIM_INFINITY})
+	if err := features.HaveMapType(ebpf.RingBuf); errors.Is(err, ebpf.ErrNotSupported) {
+		klog.Exitf("the kernel does not support BPF ring buffers (Linux 5.8 or later, or a distribution kernel that backports them, such as RHEL 8): %s", err)
+	} else if err != nil {
+		klog.Warningf("failed to probe for BPF ring buffer support: %s", err)
 	}
 
 	resolver, err := newIPResolver(hostname)
@@ -211,7 +230,10 @@ func main() {
 	tracing.Init(machineId, hostname, version)
 	logs.Init(machineId, hostname, version)
 
-	nodeCollector := node.NewCollector(hostname, kv)
+	// Without Kubernetes there is usually no node_exporter: export the host's
+	// filesystem, load and swap metrics under its names.
+	_, standalone := resolver.(*common.VMIPResolver)
+	nodeCollector := node.NewCollector(hostname, kv, standalone)
 
 	registry := prometheus.NewRegistry()
 
@@ -231,6 +253,7 @@ func main() {
 		klog.Exitln(err)
 	}
 	registerer.MustRegister(info("node_agent_info", version))
+	registerer.MustRegister(logs.RecordsDroppedTotal)
 
 	az := ""
 	region := ""
@@ -277,10 +300,24 @@ func main() {
 
 	klog.Infoln("listening on:", *flags.ListenAddress)
 	if err := srv.ListenAndServe(); err != http.ErrServerClosed {
-		klog.Errorln(err)
+		if *flags.MetricsEndpoint == nil {
+			// Nothing can scrape the agent: exit non-zero so the service
+			// manager restarts it.
+			klog.Exitln(err)
+		} else {
+			// Metrics are pushed: the local endpoint is optional, so a
+			// taken port must not stop the agent.
+			klog.Errorln("local metrics endpoint unavailable, metrics are still pushed:", err)
+			<-ctx.Done()
+		}
 	}
+	// Before anything else stops: deliver the log lines already read and save how
+	// far each file got, within the pod's 30 s default termination grace period.
+	logs.Shutdown(logsShutdownTimeout)
 	klog.Infoln("shutdown complete")
 }
+
+const logsShutdownTimeout = 15 * time.Second
 
 func info(name, version string) prometheus.Collector {
 	g := prometheus.NewGauge(prometheus.GaugeOpts{

@@ -3,6 +3,7 @@ package containers
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -16,6 +17,7 @@ import (
 	"github.com/coroot/coroot-node-agent/ebpftracer/l7"
 	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/coroot/coroot-node-agent/gpu"
+	"github.com/coroot/coroot-node-agent/logs"
 	"github.com/coroot/coroot-node-agent/proc"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vishvananda/netns"
@@ -27,6 +29,10 @@ const (
 	MinTrafficStatsUpdateInterval = 5 * time.Second
 	IgnoredContainersCacheTTL     = 15 * time.Second
 )
+
+// eventTypeInitialScanDone, which the kernel never sends, follows the events of the
+// processes running when the agent started: their containers have been found.
+const eventTypeInitialScanDone ebpftracer.EventType = math.MaxUint32
 
 var (
 	selfNetNs                = netns.None()
@@ -54,6 +60,9 @@ type IPResolver interface {
 	StartWatching() error
 	StopWatching()
 	ResolvePodOwner(string, string) common.Workload
+	// ResolvePodOwnerChain names a pod's owners as they are, where ResolvePodOwner
+	// gives the identity metrics use.
+	ResolvePodOwnerChain(podName, podNamespace string, cacheOnly bool) (owners []common.PodOwner, complete bool)
 }
 
 type NodeConstLabels struct {
@@ -73,6 +82,10 @@ type Registry struct {
 
 	tracer *ebpftracer.Tracer
 	events chan ebpftracer.Event
+	// actualDestination is the tracer's post-NAT destination lookup for a
+	// TCP connection's local address (ebpftracer.Tracer.ActualDestination).
+	// NewRegistry always sets it.
+	actualDestination func(src netaddr.IPPort) (netaddr.IPPort, bool)
 
 	containersById         map[ContainerID]*Container
 	containersByCgroupId   map[string]*Container
@@ -161,6 +174,7 @@ func NewRegistry(reg prometheus.Registerer, rawReg prometheus.Registerer, proces
 		gpuProcessUsageSampleChan: gpuProcessUsageSampleChan,
 		nodeConstLabels:           NodeConstLabels{MachineID: machineId, SystemUUID: systemUuid, AZ: az, Region: region},
 	}
+	r.actualDestination = r.tracer.ActualDestination
 	// Register LLM metrics with the same registerer used for other container metrics
 	RegisterL7SelfMetrics(reg)
 	if *flags.EnableLLMCapture {
@@ -183,6 +197,8 @@ func NewRegistry(reg prometheus.Registerer, rawReg prometheus.Registerer, proces
 		close(r.events)
 		return nil, err
 	}
+	// Queued after the start events of the processes running now, which Run has sent.
+	r.events <- ebpftracer.Event{Type: eventTypeInitialScanDone}
 
 	return r, nil
 }
@@ -312,6 +328,8 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				return
 			}
 			switch e.Type {
+			case eventTypeInitialScanDone:
+				logs.InitialScanDone()
 			case ebpftracer.EventTypeProcessStart:
 				r.containerLock.RLock()
 				c, seen := r.containersByPid[e.Pid]
@@ -331,10 +349,16 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 					}
 				}
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					// onProcessStart, not ensureProcess: it also replaces a
+					// registered process whose pid was reused.
 					p := c.onProcessStart(e.Pid)
 					if r.processInfoCh != nil && p != nil {
 						r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}
 					}
+				}
+			case ebpftracer.EventTypeProcessExec:
+				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					c.onProcessExec(r.tracer, e.Pid)
 				}
 			case ebpftracer.EventTypeProcessExit:
 				r.containerLock.RLock()
@@ -354,8 +378,9 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 
 			case ebpftracer.EventTypeListenOpen:
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					c.ensureProcess(e.Pid)
 					c.onListenOpen(e.Pid, e.SrcAddr, false)
-					c.attachTlsUprobes(r.tracer, e.Pid)
+					c.attachTlsUprobes(r.tracer, e.Pid, true)
 				}
 			case ebpftracer.EventTypeListenClose:
 				r.containerLock.RLock()
@@ -367,11 +392,13 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 
 			case ebpftracer.EventTypeConnectionOpen:
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					c.ensureProcess(e.Pid)
 					c.onConnectionOpen(e.Pid, e.Fd, e.SrcAddr, e.DstAddr, e.ActualDstAddr, e.Timestamp, false, e.Duration)
-					c.attachTlsUprobes(r.tracer, e.Pid)
+					c.attachTlsUprobes(r.tracer, e.Pid, true)
 				}
 			case ebpftracer.EventTypeConnectionError:
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
+					c.ensureProcess(e.Pid)
 					c.onConnectionOpen(e.Pid, e.Fd, e.SrcAddr, e.DstAddr, e.ActualDstAddr, 0, true, e.Duration)
 				}
 			case ebpftracer.EventTypeConnectionClose:
@@ -414,11 +441,19 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 	}
 }
 
+func containerIdOf(c *Container) ContainerID {
+	if c == nil {
+		return ""
+	}
+	return c.id
+}
+
 // processL7Event handles an L7 event, queueing it for retry if the connection isn't found yet
 func (r *Registry) processL7Event(e ebpftracer.Event) {
 	defer func() {
 		if p := recover(); p != nil {
 			klog.Errorf("recovered from panic in L7 event handler: pid=%d fd=%d protocol=%d: %v", e.Pid, e.Fd, e.L7Request.Protocol, p)
+			dropL7Event(containerIdOf(r.containersByPid[e.Pid]), "panic", e.Pid, e.Fd, e.L7Request, e.SocketInfo)
 		}
 	}()
 	if c := r.containersByPid[e.Pid]; c != nil {
@@ -462,6 +497,7 @@ func (r *Registry) queueL7EventForRetry(e ebpftracer.Event) {
 	const maxPendingEvents = 500
 	if len(r.pendingL7Events) >= maxPendingEvents {
 		klog.V(3).Infof("L7_EVENT_QUEUE_FULL: dropping event pid=%d fd=%d", e.Pid, e.Fd)
+		dropL7Event(containerIdOf(r.containersByPid[e.Pid]), "retry_queue_full", e.Pid, e.Fd, e.L7Request, e.SocketInfo)
 		return
 	}
 
@@ -496,6 +532,7 @@ func (r *Registry) processPendingL7Events() {
 		// Expire old events
 		if now.Sub(p.addedAt) > maxAge {
 			klog.V(3).Infof("L7_EVENT_EXPIRED: pid=%d fd=%d age=%v", p.event.Pid, p.event.Fd, now.Sub(p.addedAt))
+			dropL7Event(containerIdOf(r.containersByPid[p.event.Pid]), "retry_expired", p.event.Pid, p.event.Fd, p.event.L7Request, p.event.SocketInfo)
 			continue
 		}
 
@@ -505,12 +542,15 @@ func (r *Registry) processPendingL7Events() {
 			if p.retryCount < maxRetries {
 				p.retryCount++
 				stillPending = append(stillPending, p)
+			} else {
+				dropL7Event("", "unknown_process", p.event.Pid, p.event.Fd, p.event.L7Request, p.event.SocketInfo)
 			}
 			continue
 		}
 
 		ip2fqdn, result, panicked := r.safeOnL7Request(c, p.event)
 		if panicked {
+			dropL7Event(c.id, "panic", p.event.Pid, p.event.Fd, p.event.L7Request, p.event.SocketInfo)
 			continue
 		}
 		if result == L7RequestConnNotFound {
@@ -520,6 +560,7 @@ func (r *Registry) processPendingL7Events() {
 				stillPending = append(stillPending, p)
 			} else {
 				klog.V(3).Infof("L7_EVENT_MAX_RETRIES: pid=%d fd=%d", p.event.Pid, p.event.Fd)
+				dropL7Event(c.id, unknownConnectionReason(p.event.SocketInfo), p.event.Pid, p.event.Fd, p.event.L7Request, p.event.SocketInfo)
 			}
 			continue
 		}
@@ -592,6 +633,10 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 		r.containerLock.Lock()
 		r.containersByPid[pid] = c
 		r.containerLock.Unlock()
+		// The pid may have been mapped without its start event (e.g. a unit's
+		// new main process after a restart); register it so the container
+		// does not go zombie while the process is alive.
+		c.ensureProcess(pid)
 		return c
 	}
 	r.containerLock.RUnlock()
@@ -613,17 +658,18 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	}
 	id := calcId(cg, md)
 	if id == "" {
-		if cg.Id == "/init.scope" && pid != 1 {
+		// systemd forks a unit's process inside its own /init.scope and
+		// moves it to the unit's cgroup before exec. Caching the pid as
+		// ignored here would drop that exec, and a unit that does nothing
+		// else would never be detected. Processes in the root cgroup (hosts
+		// without systemd) are cached as before.
+		if cg.InitScope() && pid != 1 {
 			klog.V(5).InfoS("ignoring without persisting", "cg", cg.Id, "pid", pid)
 		} else {
 			klog.V(5).InfoS("ignoring", "cg", cg.Id, "pid", pid)
 			r.containerLock.Lock()
 			t := time.Now()
 			r.containersByPidIgnored[pid] = &t
-			// Clean up stale ignored PIDs while we have the lock
-			if oldT := r.containersByPidIgnored[pid]; oldT != nil && time.Since(*oldT) >= IgnoredContainersCacheTTL {
-				delete(r.containersByPidIgnored, pid)
-			}
 			r.containerLock.Unlock()
 		}
 		return nil
@@ -667,6 +713,7 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	}
 	if c := r.containersByCgroupId[cg.Id]; c != nil {
 		r.containersByPid[pid] = c
+		c.ensureProcess(pid)
 		return c
 	}
 	if c := r.containersById[id]; c != nil {
@@ -697,6 +744,7 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 	r.containersByPid[pid] = c
 	r.containersByCgroupId[cg.Id] = c
 	r.containersById[id] = c
+	c.ensureProcess(pid)
 	return c
 }
 
@@ -708,6 +756,17 @@ func (r *Registry) updateEbpfStatsAndActiveConns() {
 	if !r.tracer.Ready() {
 		return
 	}
+	// TLS plaintext the kernel could not attribute to a socket, per process:
+	// counted on the process's container and logged once per binary.
+	for pid, byReason := range r.tracer.TLSPlaintextDroppedByPid() {
+		r.containerLock.RLock()
+		c := r.containersByPid[pid]
+		r.containerLock.RUnlock()
+		if c != nil {
+			c.recordTLSDrops(pid, byReason)
+		}
+	}
+
 	// Traffic stats from eBPF maps
 	iter := r.tracer.ActiveConnectionsIterator()
 	cid := ebpftracer.ConnectionId{}
@@ -730,7 +789,7 @@ func (r *Registry) updateEbpfStatsAndActiveConns() {
 			// otherwise never be retried.
 			if !tlsRechecked[cid.PID] {
 				tlsRechecked[cid.PID] = true
-				c.attachTlsUprobes(r.tracer, cid.PID)
+				c.attachTlsUprobes(r.tracer, cid.PID, false)
 			}
 		}
 	}
@@ -794,6 +853,7 @@ func (r *Registry) evictStaleCounterLabels() {
 	for _, c := range containers {
 		activeKeys, activeFailedDsts := c.activeCounterLabelKeys()
 		c.tcpMetrics.EvictStaleLabels(activeKeys, activeFailedDsts)
+		c.l7Stats.EvictIdleHTTP(time.Now(), *flags.HTTPPathIdleTTL)
 	}
 }
 

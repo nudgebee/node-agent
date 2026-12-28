@@ -34,22 +34,42 @@
     asm volatile ("%0 &= %1" : "+r"(size) : "i"(MAX_PAYLOAD_SIZE-1));   \
 })
 
+// TRUNCATE_COPY_SIZE bounds a copy into a MAX_PAYLOAD_SIZE buffer (an
+// event's payload or response, a request's payload) to the whole buffer.
+// TRUNCATE_PAYLOAD_SIZE stops one byte short, while payload_size and
+// userspace allow MAX_PAYLOAD_SIZE: a 4096-byte write, which is how Go's
+// HTTP/2 flushes its 4 KB write buffer, was decoded with a last byte the
+// event never wrote, inside whichever frame crossed the end of the buffer.
+//
+// The clamp is asm so the verifier sees the compare on the register the copy
+// uses: written in C, clang compared a copy and the verifier lost the bound.
+#define TRUNCATE_COPY_SIZE(size) ({                                         \
+    asm volatile ("if %0 <= %1 goto +1\n\t%0 = %1"                          \
+                  : "+r"(size) : "i"(MAX_PAYLOAD_SIZE));                     \
+})
+
 // COPY_PAYLOAD for use with non-ringbuf allocations (l7_request heap)
 #define COPY_PAYLOAD(dst, size, src) ({     \
-    TRUNCATE_PAYLOAD_SIZE(size);            \
+    TRUNCATE_COPY_SIZE(size);               \
     if (bpf_probe_read(dst, size, src)) {   \
         return 0;                           \
     }                                       \
 })
 
-// COPY_PAYLOAD_RINGBUF for use with ring buffer allocations
-// Discards the event and returns 0 on failure to satisfy eBPF verifier
-#define COPY_PAYLOAD_RINGBUF(e, dst, size, src) ({  \
-    TRUNCATE_PAYLOAD_SIZE(size);                    \
-    if (bpf_probe_read(dst, size, src)) {           \
-        bpf_ringbuf_discard(e, 0);                  \
-        return 0;                                   \
-    }                                               \
+// connection.l7_lost bits: events lost on the written and read side.
+#define L7_LOST_WRITES 1
+#define L7_LOST_READS  2
+
+// COPY_PAYLOAD_RINGBUF copies a payload into an event from reserve_l7_event.
+// If the read fails the event is dropped (returns 0), and the loss is
+// recorded on the connection as send_event records a full ring buffer, so a
+// stateful parser learns of the gap.
+#define COPY_PAYLOAD_RINGBUF(conn, lost, dst, size, src) ({     \
+    TRUNCATE_COPY_SIZE(size);                                   \
+    if (bpf_probe_read(dst, size, src)) {                       \
+        (conn)->l7_lost |= (lost);                              \
+        return 0;                                               \
+    }                                                           \
 })
 
 #define IOVEC_BUF_SIZE MAX_PAYLOAD_SIZE * 2  // must be double of MAX_PAYLOAD_SIZE
@@ -85,7 +105,7 @@ struct l7_event {
     __u8 protocol;
     __u8 method;
     __u8 is_tls;  // payload came from a TLS library hook, i.e. it is plaintext
-    __u8 padding;
+    __u8 lost_before; // connection.l7_lost when this event was sent
     __u32 statement_id;
     __u64 payload_size;
     __u64 response_size;
@@ -96,7 +116,7 @@ struct l7_event {
     __u16 dport;         // Destination port
     __u16 addr_family;   // AF_INET (2) or AF_INET6 (10)
     __u8 socket_info_valid;  // 1 if socket info was extracted
-    __u8 padding2;
+    __u8 sock_type;          // socket->type, see struct socket_tuple
     char payload[MAX_PAYLOAD_SIZE];
     char response[MAX_PAYLOAD_SIZE];
 };
@@ -217,8 +237,34 @@ struct user_msghdr {
     __u32 msg_flags;
 };
 
-// send_event submits an L7 event to the ring buffer
-// The event must have been allocated via bpf_ringbuf_reserve(&l7_events, ...)
+// l7_ringbuf_drops counts L7 events lost because l7_events was full.
+// Userspace exports it as node_agent_l7_ringbuf_drops_total.
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, 1);
+} l7_ringbuf_drops SEC(".maps");
+
+// L7_EVENT_LEN_MASK is the smallest all-ones mask covering sizeof(struct
+// l7_event); send_event uses it to bound the record length for the verifier.
+#define L7_EVENT_LEN_MASK 0x3fff
+
+// l7_event_heap is where an event is built before it is copied into
+// l7_events at its actual size (see send_event).
+struct {
+     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+     __type(key, int);
+     __type(value, struct l7_event);
+     __uint(max_entries, 1);
+} l7_event_heap SEC(".maps");
+
+// send_event copies an L7 event built by reserve_l7_event into the ring
+// buffer, sized to what it carries. Records used to be reserved at the full
+// struct size, two MAX_PAYLOAD_SIZE buffers whatever the payload, so a burst
+// of small events (HTTP/2 frames of a streaming response) filled the buffer
+// with mostly empty slots and later events were lost. Payload and response
+// stay at their fixed offsets, so userspace decodes either size the same way.
 static inline __attribute__((__always_inline__))
 void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn) {
     e->connection_timestamp = conn->timestamp;
@@ -239,35 +285,70 @@ void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct 
         e->dport = tuple.dport;
         e->addr_family = tuple.family;
         e->socket_info_valid = 1;
+        e->sock_type = tuple.sock_type;
     } else {
         e->socket_info_valid = 0;
     }
 
-    bpf_ringbuf_submit(e, 0);
+    __u64 data = e->response_size ? e->response_size : e->payload_size;
+    if (data > MAX_PAYLOAD_SIZE) {
+        data = MAX_PAYLOAD_SIZE;
+    }
+    __u64 len = (e->response_size ? __builtin_offsetof(struct l7_event, response)
+                                  : __builtin_offsetof(struct l7_event, payload)) + data;
+    // Bound len for the verifier: the mask makes it non-negative and small,
+    // the comparison caps it at the event's size.
+    asm volatile ("%0 &= %1" : "+r"(len) : "i"(L7_EVENT_LEN_MASK));
+    if (len > sizeof(struct l7_event)) {
+        len = sizeof(struct l7_event);
+    }
+    // A record with a response carries the whole payload buffer, so the bytes
+    // between payload_size and MAX_PAYLOAD_SIZE are left over from an earlier
+    // event on this CPU. They are plaintext the agent already received, the
+    // ring is readable only by the agent, and the decoder copies exactly
+    // payload_size bytes; zeroing 4 KB per event would cost more than it buys.
+    //
+    // A lost event leaves a gap in its connection's stream that a stateful
+    // parser cannot see on its own: HTTP/2 frames are cut mid-way and the
+    // HPACK table misses insertions, so later headers decode to wrong values.
+    // Record the loss on the connection and hand it to the next event that is
+    // delivered. The read-modify-write is not atomic (atomic OR needs 5.12);
+    // two CPUs racing on one connection can lose a flag, rarely.
+    e->lost_before = conn->l7_lost;
+    if (bpf_ringbuf_output(&l7_events, e, len, 0)) {
+        __u32 zero = 0;
+        __u64 *drops = bpf_map_lookup_elem(&l7_ringbuf_drops, &zero);
+        if (drops) {
+            *drops += 1;
+        }
+        conn->l7_lost |= e->method == METHOD_HTTP2_SERVER_FRAMES ? L7_LOST_READS : L7_LOST_WRITES;
+    } else if (e->lost_before) {
+        conn->l7_lost = 0;
+    }
 }
 
-// reserve_l7_event allocates an l7_event from the ring buffer
-// Returns NULL if the ring buffer is full (backpressure)
+// reserve_l7_event returns this CPU's scratch event, with its header reset.
+// Nothing is taken from the ring buffer until send_event, so an event that is
+// built and then dropped (most reads turn out not to need one) costs no ring
+// space.
 static inline __attribute__((__always_inline__))
 struct l7_event *reserve_l7_event(void) {
-    struct l7_event *e = bpf_ringbuf_reserve(&l7_events, sizeof(struct l7_event), 0);
-    if (e) {
-        // Initialize event to zero state
-        e->protocol = PROTOCOL_UNKNOWN;
-        e->status = STATUS_UNKNOWN;
-        e->method = METHOD_UNKNOWN;
-        e->statement_id = 0;
-        e->payload_size = 0;
-        e->response_size = 0;
+    int zero = 0;
+    struct l7_event *e = bpf_map_lookup_elem(&l7_event_heap, &zero);
+    if (!e) {
+        return 0;
     }
+    __builtin_memset(e, 0, __builtin_offsetof(struct l7_event, payload));
+    e->protocol = PROTOCOL_UNKNOWN;
+    e->status = STATUS_UNKNOWN;
+    e->method = METHOD_UNKNOWN;
     return e;
 }
 
-// discard_l7_event discards a reserved event without sending
-// Use when an error occurs after reserve but before send
+// discard_l7_event drops an event from reserve_l7_event without sending it.
+// The scratch buffer needs no release; this marks where an event is dropped.
 static inline __attribute__((__always_inline__))
 void discard_l7_event(struct l7_event *e) {
-    bpf_ringbuf_discard(e, 0);
 }
 
 static inline __attribute__((__always_inline__))
@@ -287,8 +368,8 @@ __u64 read_iovec(char *iovec, __u64 iovlen, __u64 ret, char *buf, __u64 *total_s
     }
     
     *total_size = iov.size;
-    __u64 size = MIN(iov.size, MAX_PAYLOAD_SIZE);
-    TRUNCATE_PAYLOAD_SIZE(size);
+    __u64 size = iov.size;
+    TRUNCATE_COPY_SIZE(size);
     
     // Direct copy without offset arithmetic on map values
     if (bpf_probe_read(buf, size, (void *)iov.buf)) {
@@ -335,6 +416,64 @@ void count_ciphertext_skip(__u32 direction) {
     if (v) {
         *v += 1;
     }
+}
+
+// tls_plaintext_dropped counts TLS plaintext a library hook saw but could not
+// attribute to a socket, so it never left the kernel. Without it these losses
+// were visible only through bpf_printk in a debug build. Userspace exports it
+// as node_agent_tls_plaintext_dropped_total{reason}; the indexes must match
+// tlsDropReasons in tracer.go.
+#define TLS_DROP_GO_FD_UNKNOWN       0 // Go crypto/tls call whose socket fd could not be read; includes in-memory conns (net.Pipe, bufconn)
+#define TLS_DROP_SSL_READ_FD_UNKNOWN 1 // SSL_read returned data, its socket was never seen
+#define TLS_DROP_SSL_WRITE_UNCLAIMED 2 // SSL_write plaintext never matched to a socket write
+#define TLS_DROP_REASONS             3
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, TLS_DROP_REASONS);
+} tls_plaintext_dropped SEC(".maps");
+
+static inline __attribute__((__always_inline__))
+void count_tls_drop(__u32 reason) {
+    __u64 *v = bpf_map_lookup_elem(&tls_plaintext_dropped, &reason);
+    if (v) {
+        *v += 1;
+    }
+}
+
+// tls_plaintext_dropped_by_pid attributes the same losses to a process, so
+// userspace can name the container and binary they come from. The per-CPU
+// total above cannot. Userspace reads and deletes the entries periodically.
+struct tls_drop_key {
+    __u32 pid;
+    __u32 reason;
+};
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct tls_drop_key));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, 4096);
+} tls_plaintext_dropped_by_pid SEC(".maps");
+
+// count_tls_drop_by_pid also attributes a loss to the current process. It is
+// used only from the TLS library uprobes, which are small, and kept out of
+// the syscall programs, which are already near the verifier's limits.
+static inline __attribute__((__always_inline__))
+void count_tls_drop_by_pid(__u32 reason) {
+    count_tls_drop(reason);
+    struct tls_drop_key k = {};
+    k.pid = bpf_get_current_pid_tgid() >> 32;
+    k.reason = reason;
+    __u64 *v = bpf_map_lookup_elem(&tls_plaintext_dropped_by_pid, &k);
+    if (v) {
+        __sync_fetch_and_add(v, 1);
+        return;
+    }
+    __u64 one = 1;
+    bpf_map_update_elem(&tls_plaintext_dropped_by_pid, &k, &one, BPF_NOEXIST);
 }
 
 // mark_tls records that a TLS library hook handles this connection.
@@ -450,6 +589,17 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             // here on.
             conn_on_stack.timestamp = bpf_ktime_get_ns();
             bpf_map_update_elem(&active_connections, &cid, &conn_on_stack, BPF_NOEXIST);
+            // Continue on the map entry (another CPU's, if it won the race):
+            // the protocol detected below, and a loss recorded by
+            // send_event, would otherwise be written to this stack copy and
+            // discarded, and the next write would have to detect afresh.
+            struct connection *tracked = bpf_map_lookup_elem(&active_connections, &cid);
+            if (tracked) {
+                conn = tracked;
+                // If another CPU inserted it first (the TCP connect path
+                // does, with tls 0), the mark above went to the stack copy.
+                mark_tls(conn);
+            }
         }
     } else if (conn->tls) {
         if (is_tls_clienthello(payload, size)) {
@@ -499,7 +649,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->method = METHOD_HTTP2_CLIENT_FRAMES;
         e->duration = bpf_ktime_get_ns();
         e->payload_size = size;
-        COPY_PAYLOAD_RINGBUF(e, e->payload, size, payload);
+        COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         if (is_tls) { bpf_printk("l7_H2_SENT: pid=%u fd=%llu size=%llu", cid.pid, fd, size); }
         return 0;
@@ -516,15 +666,26 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             e->method = 0;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = size;
-            COPY_PAYLOAD_RINGBUF(e, e->payload, size, payload);
+            COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
         }
 
         // Port-based HTTP/2 hint: Try HTTP/2 detection first for HTTPS traffic (port 443/8443)
         // Most modern HTTPS traffic uses HTTP/2, and this helps detect gRPC DATA frames
-        // that don't have the connection preface
-        if (conn->dport != 53 && http2_detection_allowed(conn) && is_likely_http2_port(conn->dport) && looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)) {
+        // that don't have the connection preface.
+        //
+        // The client connection preface is unambiguous on any port, and must be
+        // checked before the detectors below: is_redis_query takes anything
+        // starting with an uppercase letter, "PRI * HTTP/2.0" included. On
+        // other ports the connection was cached as Redis, and every write
+        // until the first server frame was read (the preface and, from Go and
+        // gRPC clients, the first request's headers) was lost. Those headers
+        // carry most of the HPACK dynamic table's insertions, so the table
+        // was missing them for the life of the connection.
+        if (conn->dport != 53 && http2_detection_allowed(conn) &&
+            (is_http2_client_preface(payload, size) ||
+             (is_likely_http2_port(conn->dport) && looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)))) {
             conn->protocol = PROTOCOL_HTTP2; // Cache for subsequent frames
             struct l7_event *e = reserve_l7_event();
             if (!e) { return 0; }
@@ -532,7 +693,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             e->method = METHOD_HTTP2_CLIENT_FRAMES;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = size;
-            COPY_PAYLOAD_RINGBUF(e, e->payload, size, payload);
+            COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
         }
@@ -576,7 +737,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             e->method = METHOD_HTTP2_CLIENT_FRAMES;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = size;
-            COPY_PAYLOAD_RINGBUF(e, e->payload, size, payload);
+            COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
         } else if (conn->dport == 5672 && (is_rabbitmq_connection(payload, size) || is_amqp_frame(payload, size) || is_amqp_method_frame(payload, size))) {
@@ -611,7 +772,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->protocol = PROTOCOL_POSTGRES;
         e->method = METHOD_STATEMENT_CLOSE;
         e->payload_size = size;
-        COPY_PAYLOAD_RINGBUF(e, e->payload, size, payload);
+        COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         return 0;
     }
@@ -621,7 +782,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->protocol = PROTOCOL_MYSQL;
         e->method = METHOD_STATEMENT_CLOSE;
         e->payload_size = size;
-        COPY_PAYLOAD_RINGBUF(e, e->payload, size, payload);
+        COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         return 0;
     }
@@ -756,7 +917,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
         e->method = METHOD_HTTP2_SERVER_FRAMES;
         e->duration = bpf_ktime_get_ns();
         e->payload_size = ret;
-        COPY_PAYLOAD_RINGBUF(e, e->payload, ret, payload);
+        COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
         send_event(ctx, e, cid, conn);
         return 0;
     }
@@ -773,7 +934,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
             e->protocol = PROTOCOL_DNS;
             e->duration = bpf_ktime_get_ns() - req->ns;
             e->payload_size = ret;
-            COPY_PAYLOAD_RINGBUF(e, e->payload, ret, payload);
+            COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
             send_event(ctx, e, cid, conn);
             bpf_map_delete_elem(&active_l7_requests, &k);
             return 0;
@@ -791,7 +952,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
             e->method = METHOD_HTTP2_SERVER_FRAMES;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = ret;
-            COPY_PAYLOAD_RINGBUF(e, e->payload, ret, payload);
+            COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
             send_event(ctx, e, cid, conn);
             return 0;
         } else {
@@ -802,7 +963,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
 
     e->protocol = req->protocol;
     e->payload_size = req->payload_size;
-    COPY_PAYLOAD_RINGBUF(e, e->payload, req->payload_size, req->payload);
+    COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, req->payload_size, req->payload);
     if (e->protocol == PROTOCOL_HTTP) {
         response = is_http_response(payload, &e->status);
     } else if (e->protocol == PROTOCOL_POSTGRES) {
@@ -829,7 +990,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     } else if (e->protocol == PROTOCOL_KAFKA) {
         response = is_kafka_response(payload, req->request_id);
     } else if (e->protocol == PROTOCOL_CLICKHOUSE) {
-        response = is_clickhouse_response(payload, &e->status);
+        response = is_clickhouse_response(payload, ret, &e->status);
         if (!response) {
             discard_l7_event(e);
             return 0; // keeping the query in the map
@@ -857,7 +1018,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     }
     e->duration = bpf_ktime_get_ns() - req->ns;
     e->response_size = ret;
-    COPY_PAYLOAD_RINGBUF(e, e->response, ret, payload);
+    COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->response, ret, payload);
     send_event(ctx, e, cid, conn);
     return 0;
 }
@@ -889,26 +1050,71 @@ void ssl_remember_fd(__u32 pid, __u64 ssl, __u64 fd) {
     bpf_map_update_elem(&ssl_fds, &k, &fd, BPF_ANY);
 }
 
+// starts_with_tls_record reports whether a socket write begins with a TLS
+// record header: content type 20-23 (change_cipher_spec, alert, handshake,
+// application_data) and protocol version 3.x. buf is the write buffer, or an
+// iovec array when iovlen is set.
+static inline __attribute__((__always_inline__))
+int starts_with_tls_record(char *buf, __u64 iovlen) {
+    char *p = buf;
+    if (iovlen) {
+        struct iovec iov = {};
+        if (bpf_probe_read(&iov, sizeof(iov), buf)) {
+            return 0;
+        }
+        p = iov.buf;
+    }
+    __u8 h[3] = {};
+    if (bpf_probe_read(&h, sizeof(h), p)) {
+        return 0;
+    }
+    return h[0] >= 20 && h[0] <= 23 && h[1] == 3 && h[2] <= 4;
+}
+
 // ssl_claim_write hands the plaintext of a pending SSL_write to the socket
 // write that carries it. Returns 1 when this write is that socket.
+//
+// *buf and *size describe the socket write on entry (an iovec array when
+// iovlen is set) and the plaintext on a successful claim. Only a write that
+// starts with a TLS record can carry the ciphertext: with a memory BIO the
+// application sends the ciphertext itself after SSL_write returns, and an
+// unrelated write on the same thread in between (a DNS query, a log line, a
+// metrics datagram) used to take the plaintext and be marked as TLS.
 static inline __attribute__((__always_inline__))
-int ssl_claim_write(__u64 tid, __u64 fd, char **buf, __u64 *size) {
+int ssl_claim_write(__u64 tid, __u64 fd, char **buf, __u64 *size, __u64 iovlen) {
     struct ssl_args *args = bpf_map_lookup_elem(&ssl_write_pending, &tid);
     if (!args) {
         return 0;
     }
     if (bpf_ktime_get_ns() - args->ns > SSL_PENDING_WRITE_TTL_NS) {
         bpf_map_delete_elem(&ssl_write_pending, &tid);
+        count_tls_drop(TLS_DROP_SSL_WRITE_UNCLAIMED);
         return 0;
     }
     __u32 pid = tid >> 32;
     if (!ssl_socket_fd(pid, fd)) {
         return 0;
     }
+    if (!starts_with_tls_record(*buf, iovlen)) {
+        return 0;
+    }
+    // This write's ciphertext is replaced by the plaintext below, so the
+    // connection's sent bytes would otherwise never include it. The size of
+    // a vectored write is not known here; it is left out.
+    __u64 ciphertext_size = *size;
     *buf = args->buf;
     *size = args->size;
     ssl_remember_fd(pid, args->ssl, fd);
     bpf_map_delete_elem(&ssl_write_pending, &tid);
+    if (ciphertext_size) {
+        struct connection_id cid = {};
+        cid.pid = pid;
+        cid.fd = fd;
+        struct connection *conn = bpf_map_lookup_elem(&active_connections, &cid);
+        if (conn) {
+            __sync_fetch_and_add(&conn->bytes_sent, ciphertext_size);
+        }
+    }
     return 1;
 }
 
@@ -944,7 +1150,7 @@ SEC("tracepoint/syscalls/sys_enter_write")
 int sys_enter_write(struct trace_event_raw_sys_enter_rw__stub* ctx) {
     char *buf = ctx->buf;
     __u64 size = ctx->size;
-    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size);
+    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size, 0);
     return trace_enter_write(ctx, ctx->fd, is_tls, buf, size, 0);
 }
 
@@ -953,7 +1159,7 @@ int sys_enter_writev(struct trace_event_raw_sys_enter_rw__stub* ctx) {
     char *buf = ctx->buf;
     __u64 size = 0;
     __u64 iovlen = ctx->size;
-    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size);
+    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size, iovlen);
     if (is_tls) {
         iovlen = 0;
     }
@@ -969,7 +1175,7 @@ int sys_enter_sendmsg(struct trace_event_raw_sys_enter_rw__stub* ctx) {
     char *buf = (char*)msghdr.msg_iov;
     __u64 size = 0;
     __u64 iovlen = msghdr.msg_iovlen;
-    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size);
+    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size, iovlen);
     if (is_tls) {
         iovlen = 0;
     }
@@ -997,7 +1203,7 @@ SEC("tracepoint/syscalls/sys_enter_sendto")
 int sys_enter_sendto(struct trace_event_raw_sys_enter_rw__stub* ctx) {
     char *buf = ctx->buf;
     __u64 size = ctx->size;
-    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size);
+    __u16 is_tls = ssl_claim_write(bpf_get_current_pid_tgid(), ctx->fd, &buf, &size, 0);
     return trace_enter_write(ctx, ctx->fd, is_tls, buf, size, 0);
 }
 

@@ -86,6 +86,38 @@ func TestNormalizeFQDN(t *testing.T) {
 	assert.Equal(t, "example.io.search_path_suffix", NormalizeFQDN("example.io.svc.default.cluster.local", "TypeA"))
 }
 
+func TestCollapseSearchPath(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		// A service name with each search domain of a pod appended. The
+		// namespace has a hyphen, so no update of the public suffix list
+		// can make it a top-level domain.
+		{"api.team-a.svc.cluster.local.team-a.svc.cluster.local", "api.team-a.svc.search_path_suffix"},
+		{"api.team-a.svc.cluster.local.svc.cluster.local", "api.team-a.svc.search_path_suffix"},
+		{"api.team-a.svc.cluster.local.cluster.local", "api.team-a.svc.search_path_suffix"},
+		{"api.team-a.svc.cluster.local.c.example-project.internal", "api.team-a.svc.search_path_suffix"},
+		{"api.team-a.svc.cluster.local.google.internal", "api.team-a.svc.search_path_suffix"},
+		{"api.team-a.svc.svc.cluster.local", "api.team-a.svc.search_path_suffix"},
+		// An external name under a top-level domain NormalizeFQDN does not know.
+		{"logs.example.in.svc.cluster.local", "logs.example.in.search_path_suffix"},
+		{"logs.example.in.default.svc.cluster.local", "logs.example.in.search_path_suffix"},
+		{"logs.example.in.cluster.local", "logs.example.in.search_path_suffix"},
+		{"logs.example.in.c.example-project.internal", "logs.example.in.search_path_suffix"},
+		{"app.example.dev.ec2.internal", "app.example.dev.search_path_suffix"},
+		// A namespace named like a top-level domain is cut one label early.
+		{"api.shop.svc.cluster.local.cluster.local", "api.shop.search_path_suffix"},
+		// Already complete, or nothing to cut.
+		{"api.team-a.svc.cluster.local", "api.team-a.svc.search_path_suffix"},
+		{"logs.example.in", "logs.example.in"},
+		{"redis.cluster.local", "redis.cluster.local"},
+		{"redis.c.example-project.internal", "redis.c.example-project.internal"},
+		{"redis", "redis"},
+		{"in.svc.cluster.local", "in.svc.search_path_suffix"},
+		{"example.com.search_path_suffix", "example.com.search_path_suffix"},
+	} {
+		assert.Equal(t, tc.want, CollapseSearchPath(tc.name), tc.name)
+	}
+}
+
 func TestDestinationLabelValue(t *testing.T) {
 	fqdn := HostPortWithEmptyIP("api.openai.com", 443)
 	internal := internalHP("10.64.3.17", 8080)
@@ -155,5 +187,41 @@ func BenchmarkNormalizeFQDN(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		NormalizeFQDN("ip-172-1-2-3.ec2.internal", "TypeA")
 		NormalizeFQDN("example.io.svc.default.cluster.local", "TypeA")
+	}
+}
+
+func TestPortFilter(t *testing.T) {
+	var nilFilter *portFilter
+	assert.False(t, nilFilter.ShouldBeSkipped(40000))
+
+	f, err := newPortFilter("32768-60999")
+	assert.NoError(t, err)
+	assert.False(t, f.ShouldBeSkipped(32767))
+	assert.True(t, f.ShouldBeSkipped(32768))
+	assert.True(t, f.ShouldBeSkipped(60999))
+	assert.False(t, f.ShouldBeSkipped(61000))
+	assert.False(t, f.ShouldBeSkipped(50051)) // well-known port within the range
+
+	for _, s := range []string{"1024-23768 30000-65535", "1024-23768,30000-65535", " 1024-23768 , 30000-65535 "} {
+		f, err = newPortFilter(s)
+		assert.NoError(t, err, s)
+		assert.False(t, f.ShouldBeSkipped(1023), s)
+		assert.True(t, f.ShouldBeSkipped(1024), s)
+		assert.True(t, f.ShouldBeSkipped(23768), s)
+		assert.False(t, f.ShouldBeSkipped(23769), s) // between the ranges
+		assert.False(t, f.ShouldBeSkipped(29999), s)
+		assert.True(t, f.ShouldBeSkipped(30000), s)
+		assert.True(t, f.ShouldBeSkipped(65535), s)
+		assert.False(t, f.ShouldBeSkipped(50051), s)
+	}
+
+	f, err = newPortFilter("8080-8080")
+	assert.NoError(t, err)
+	assert.True(t, f.ShouldBeSkipped(8080))
+	assert.False(t, f.ShouldBeSkipped(8081))
+
+	for _, s := range []string{"", "  ", "32768", "-", "a-b", "32768-", "-60999", "60999-32768", "32768-65536", "-1-10"} {
+		_, err = newPortFilter(s)
+		assert.Error(t, err, s)
 	}
 }

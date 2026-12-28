@@ -102,6 +102,10 @@ type ActiveConnection struct {
 	Timestamp      uint64
 	Closed         time.Time
 
+	// dst is the address the socket is connected to, before NAT. It tells
+	// this connection apart from another socket that had the same fd number.
+	dst netaddr.IPPort
+
 	BytesSent     uint64
 	BytesReceived uint64
 	Protocol      uint8
@@ -132,6 +136,7 @@ type Container struct {
 
 	processes map[uint32]*Process
 
+	createdAt time.Time // when the agent found the container
 	startedAt time.Time
 	zombieAt  time.Time
 
@@ -156,6 +161,9 @@ type Container struct {
 
 	nodejsStats *ebpftracer.NodejsStats
 	pythonStats *ebpftracer.PythonStats
+	// tlsDrops counts TLS plaintext the kernel could not attribute to a
+	// socket for this container's processes, by reason. Guarded by lock.
+	tlsDrops map[string]float64
 
 	mounts     map[string]proc.MountInfo
 	seenMounts map[uint64]struct{}
@@ -243,6 +251,8 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		cgroup:   cg,
 		metadata: md,
 
+		createdAt: time.Now(),
+
 		processes: map[uint32]*Process{},
 
 		delaysByPid: map[uint32]Delays{},
@@ -319,6 +329,18 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	defer c.collectMu.Unlock()
 	collectStart := time.Now()
 
+	if taskstatsClient != nil {
+		// Processes whose exit event was missed: without this they keep
+		// the container out of zombie state and its age wrong.
+		for pid, p := range c.updateDelays() {
+			c.onProcessExitIf(pid, p)
+		}
+	}
+
+	if minAge := *flags.MinContainerAge; minAge > 0 && c.youngerThan(minAge) {
+		return
+	}
+
 	if c.metadata.image != "" || !c.metadata.systemd.IsEmpty() {
 		ch <- c.gauge(metrics.ContainerInfo, 1, c.metadata.image, c.metadata.systemd.TriggeredBy, c.metadata.systemd.Type)
 	}
@@ -334,7 +356,6 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	}
 
 	if taskstatsClient != nil {
-		c.updateDelays()
 		ch <- c.counter(metrics.CPUDelay, float64(c.delays.cpu)/float64(time.Second))
 		ch <- c.counter(metrics.DiskDelay, float64(c.delays.disk)/float64(time.Second))
 	}
@@ -342,6 +363,7 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	if s := c.cgroup.MemoryStat(); s != nil {
 		ch <- c.gauge(metrics.MemoryRss, float64(s.RSS))
 		ch <- c.gauge(metrics.MemoryCache, float64(s.Cache))
+		ch <- c.gauge(metrics.MemoryWorkingSet, float64(s.WorkingSet))
 		if s.Limit > 0 {
 			ch <- c.gauge(metrics.MemoryLimit, float64(s.Limit))
 		}
@@ -358,12 +380,17 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 
 	if disks, err := node.GetDisks(); err == nil {
 		ioStat := c.cgroup.IOStat()
+		seenVolumes := map[string]struct{}{}
 		for majorMinor, mounts := range c.getMounts() {
 			var device string
 			if dev := disks.GetParentBlockDevice(majorMinor); dev != nil {
 				device = dev.Name
 			}
 			for mountPoint, fsStat := range mounts {
+				if _, ok := seenVolumes[mountPoint+":"+device]; ok {
+					continue
+				}
+				seenVolumes[mountPoint+":"+device] = struct{}{}
 				dls := []string{mountPoint, device, c.metadata.volumes[mountPoint]}
 				ch <- c.gauge(metrics.DiskSize, float64(fsStat.CapacityBytes), dls...)
 				ch <- c.gauge(metrics.DiskUsed, float64(fsStat.UsedBytes), dls...)
@@ -450,9 +477,10 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 				}
 			}
 		}
-		if process.isGolangApp {
+		if process.golang() {
 			appTypes["golang"] = struct{}{}
 		}
+		dotNetMonitor := process.dotNet()
 		switch {
 		case proc.IsJvm(cmdline):
 			jvm, jMetrics := c.jvmMetrics(pid)
@@ -462,12 +490,12 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 					ch <- m
 				}
 			}
-		case process.dotNetMonitor != nil:
+		case dotNetMonitor != nil:
 			appTypes["dotnet"] = struct{}{}
-			appName := process.dotNetMonitor.AppName()
+			appName := dotNetMonitor.AppName()
 			if !seenDotNetApps[appName] {
 				seenDotNetApps[appName] = true
-				process.dotNetMonitor.Collect(ch)
+				dotNetMonitor.Collect(ch)
 			}
 		}
 
@@ -494,11 +522,30 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 	for appType := range appTypes {
 		ch <- c.gauge(metrics.ApplicationType, 1, appType)
 	}
-	if c.pythonStats != nil {
-		ch <- c.counter(metrics.PythonThreadLockWaitTime, c.pythonStats.ThreadLockWaitTime.Seconds())
+	// Written under c.lock by updatePythonStats/updateNodejsStats on the
+	// registry's event loop; read under it here.
+	c.lock.RLock()
+	pythonStats, nodejsStats := c.pythonStats, c.nodejsStats
+	tlsDrops := make(map[string]float64, len(c.tlsDrops))
+	for reason, n := range c.tlsDrops {
+		tlsDrops[reason] = n
 	}
-	if c.nodejsStats != nil {
-		ch <- c.counter(metrics.NodejsEventLoopBlockedTime, c.nodejsStats.EventLoopBlockedTime.Seconds())
+	var pythonLockWait, nodejsBlocked float64
+	if pythonStats != nil {
+		pythonLockWait = pythonStats.ThreadLockWaitTime.Seconds()
+	}
+	if nodejsStats != nil {
+		nodejsBlocked = nodejsStats.EventLoopBlockedTime.Seconds()
+	}
+	c.lock.RUnlock()
+	if pythonStats != nil {
+		ch <- c.counter(metrics.PythonThreadLockWaitTime, pythonLockWait)
+	}
+	if nodejsStats != nil {
+		ch <- c.counter(metrics.NodejsEventLoopBlockedTime, nodejsBlocked)
+	}
+	for reason, n := range tlsDrops {
+		ch <- c.counter(metrics.TLSPlaintextDropped, n, reason)
 	}
 
 	// --- L7 metrics: push-model, own lock ---
@@ -523,12 +570,22 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 func (c *Container) onProcessStart(pid uint32) *Process {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	stats, err := TaskstatsPID(pid)
-	if err != nil {
+	startedAt := proc.GetStartTime(pid)
+	if startedAt.IsZero() {
 		return nil
 	}
+	if p := c.processes[pid]; p != nil {
+		// Already registered for this same process: a connection can be
+		// handled before the process start event (see attachTlsUprobes).
+		// Replacing it would drop its uprobes without closing them.
+		if p.StartedAt.Equal(startedAt) {
+			return p
+		}
+		// The pid was reused: the previous process exited unnoticed.
+		c.closeProcess(pid, p)
+	}
 	c.zombieAt = time.Time{}
-	p := NewProcess(pid, stats, c.registry.tracer)
+	p := NewProcess(pid, startedAt, c.registry.tracer)
 
 	if p == nil {
 		return nil
@@ -536,9 +593,9 @@ func (c *Container) onProcessStart(pid uint32) *Process {
 	c.processes[pid] = p
 
 	if c.startedAt.IsZero() {
-		c.startedAt = stats.BeginTime
+		c.startedAt = startedAt
 	} else {
-		min := stats.BeginTime
+		min := startedAt
 		for _, p := range c.processes {
 			if p.StartedAt.Before(min) {
 				min = p.StartedAt
@@ -552,11 +609,9 @@ func (c *Container) onProcessStart(pid uint32) *Process {
 	return p
 }
 
-func (c *Container) onProcessExit(pid uint32, oomKill bool) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
+func (c *Container) onProcessExitLocked(pid uint32, oomKill bool) {
 	if p := c.processes[pid]; p != nil {
-		p.Close()
+		c.closeProcess(pid, p)
 	}
 	delete(c.processes, pid)
 	if len(c.processes) == 0 {
@@ -565,6 +620,57 @@ func (c *Container) onProcessExit(pid uint32, oomKill bool) {
 	delete(c.delaysByPid, pid)
 	if oomKill {
 		c.tcpMetrics.ObserveOOMKill()
+	}
+}
+
+// dropStaleHTTP2Parser removes the HTTP/2 parser an earlier connection left on
+// pid+fd. Parsers are keyed by pid+fd alone, so a recycled fd would otherwise
+// hand the new connection the old one's HPACK dynamic table, and its headers
+// would fail to decode or decode wrong. A parser already tagged with this
+// connection's timestamp is its own, created by an L7 event that arrived
+// before the open event, and is kept.
+//
+// A parser without a timestamp is dropped too. It was created by events from
+// a socket the kernel was not tracking, such as a connection that predates
+// the agent. The connection opening now is tracked, and the kernel stamps
+// every event of a tracked connection with its timestamp, so such a parser
+// cannot be this connection's.
+func (c *Container) dropStaleHTTP2Parser(k PidFd, timestamp uint64) {
+	if p := c.googleHTTP2Parsers[k]; p != nil && p.ConnTimestamp != timestamp {
+		delete(c.googleHTTP2Parsers, k)
+	}
+}
+
+// closeProcess releases everything held for a process that is gone. The
+// caller holds c.lock.
+func (c *Container) closeProcess(pid uint32, p *Process) {
+	p.Close()
+	if p.golang() {
+		c.registry.tracer.ReleaseGoTLSOffsets(pid)
+	}
+	if p.tlsAttached {
+		// The last chance to attribute its losses: the periodic read comes
+		// too late for a short-lived process.
+		if d := c.registry.tracer.TLSPlaintextDroppedForPid(pid); len(d) > 0 {
+			c.recordTLSDropsLocked(pid, p, d)
+		}
+	}
+}
+
+func (c *Container) onProcessExit(pid uint32, oomKill bool) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.onProcessExitLocked(pid, oomKill)
+}
+
+// onProcessExitIf handles the exit of pid only if it is still registered as
+// p: between finding p gone and getting here, the pid may have been reused
+// by a new process that must not be untracked.
+func (c *Container) onProcessExitIf(pid uint32, p *Process) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.processes[pid] == p {
+		c.onProcessExitLocked(pid, false)
 	}
 }
 
@@ -577,7 +683,8 @@ func (c *Container) onFileOpen(pid uint32, fd uint64, mnt uint64, log bool) {
 			return
 		}
 	}
-	mntId, logPath := resolveFd(pid, fd)
+	info := proc.GetFdInfo(pid, fd)
+	mntId, logPath := resolveFd(info)
 	func() {
 		if mntId == "" {
 			return
@@ -601,8 +708,19 @@ func (c *Container) onFileOpen(pid uint32, fd uint64, mnt uint64, log bool) {
 			c.lock.Unlock()
 		}
 	}()
-	if logPath != "" {
-		if *flags.EnableDynamicLogTailing {
+	if *flags.EnableDynamicLogTailing {
+		var logPaths []string
+		switch {
+		case logPath != "":
+			logPaths = []string{logPath}
+		case log && (info == nil || !strings.HasPrefix(info.Dest, "/var/log/")):
+			// The kernel saw a /var/log/ file opened, but the fd now points
+			// elsewhere (freopen): find the log files the process holds.
+			if c.logFilesScanDue(pid) {
+				logPaths = findLogFiles(pid)
+			}
+		}
+		for _, logPath := range logPaths {
 			c.lock.Lock()
 			c.runLogParser(logPath)
 			c.lock.Unlock()
@@ -670,17 +788,18 @@ func ignoreControlPlane(name string) bool {
 	return false
 }
 
-func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst netaddr.IPPort, timestamp uint64, failed bool, duration time.Duration) {
+// connectionKey applies the filters a connection must pass to be tracked and
+// builds its destination key. actualDst is the post-NAT destination if known,
+// zero otherwise. ok is false if the connection is not to be tracked. Both
+// ways a connection is created — its open event (onConnectionOpen) and the
+// socket tuple of an L7 event that arrived first (createConnectionFromSocketInfo)
+// — go through here, so they track the same connections with the same labels.
+func (c *Container) connectionKey(p *Process, src, dst, actualDst netaddr.IPPort) (key common.DestinationKey, srcWorkload, dstWorkload common.Workload, ok bool) {
 	if common.PortFilter.ShouldBeSkipped(dst.Port()) {
 		return
 	}
-	c.lock.RLock()
-	p := c.processes[pid]
-	c.lock.RUnlock()
-	if p == nil {
-		return
-	}
-	if dst.IP().IsLoopback() && !p.isHostNs() {
+	hostNs := p != nil && p.isHostNs()
+	if dst.IP().IsLoopback() && !hostNs {
 		return
 	}
 	if actualDst.Port() == 0 {
@@ -691,23 +810,39 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 		}
 	}
 
-	srcWorkload := c.ip_resolver.ResolveSource(src.IP().String(), c.srcWorkload)
+	srcWorkload = c.ip_resolver.ResolveSource(src.IP().String(), c.srcWorkload)
 	if ignoreControlPlane(srcWorkload.Name) {
 		return
 	}
-	dstWorkload := c.ip_resolver.ResolveIP(dst.IP().String())
+	dstWorkload = c.ip_resolver.ResolveIP(dst.IP().String())
 	if ignoreControlPlane(dstWorkload.Name) {
 		return
 	}
 	actualDstWorkload := c.ip_resolver.ResolveActualIP(actualDst.IP().String())
-	if actualDst.IP().IsLoopback() && !p.isHostNs() {
+	if actualDst.IP().IsLoopback() && !hostNs {
 		return
 	}
 	if common.ConnectionFilter.ShouldBeSkipped(dst.IP(), actualDst.IP()) {
 		return
 	}
+	key = common.NewDestinationKey(dst, actualDst, c.registry.getDomain(dst.IP()), dstWorkload, actualDstWorkload)
+	return key, srcWorkload, dstWorkload, true
+}
 
-	key := common.NewDestinationKey(dst, actualDst, c.registry.getDomain(dst.IP()), dstWorkload, actualDstWorkload)
+func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst netaddr.IPPort, timestamp uint64, failed bool, duration time.Duration) {
+	if common.PortFilter.ShouldBeSkipped(dst.Port()) {
+		return
+	}
+	c.lock.RLock()
+	p := c.processes[pid]
+	c.lock.RUnlock()
+	if p == nil {
+		return
+	}
+	key, srcWorkload, dstWorkload, ok := c.connectionKey(p, src, dst, actualDst)
+	if !ok {
+		return
+	}
 
 	if failed {
 		c.tcpMetrics.ObserveConnectionFailed(key.Destination(), dstWorkload)
@@ -725,6 +860,7 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 			Fd:             fd,
 			Timestamp:      timestamp,
 			srcWorkload:    srcWorkload,
+			dst:            dst,
 		}
 		c.activeConnections[ConnectionKey{src: src, dst: dst}] = connection
 		k := PidFd{Pid: pid, Fd: fd}
@@ -733,6 +869,7 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 			prev.Closed = time.Now()
 		}
 		c.connectionsByPidFd[k] = connection
+		c.dropStaleHTTP2Parser(k, timestamp)
 	}
 	c.lastConnectionAttempts[key.Destination()] = time.Now()
 }
@@ -740,60 +877,119 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 // createConnectionFromSocketInfo creates an ActiveConnection from socket info extracted in eBPF
 // This is used when TCP connection tracking fails (common for Go TLS due to goroutine thread switching)
 // but we have socket tuple info extracted directly from the fd
-func (c *Container) createConnectionFromSocketInfo(pid uint32, fd uint64, socketInfo *ebpftracer.SocketInfo) *ActiveConnection {
-	if socketInfo == nil || !socketInfo.Valid {
-		return nil
-	}
-
-	// Parse destination IP
-	dstIP, err := netaddr.ParseIP(socketInfo.DstIP)
-	if err != nil {
-		klog.V(2).Infof("createConnectionFromSocketInfo: failed to parse dst IP %s: %v", socketInfo.DstIP, err)
-		return nil
-	}
-
-	// Parse source IP
-	srcIP, err := netaddr.ParseIP(socketInfo.SrcIP)
-	if err != nil {
-		klog.V(2).Infof("createConnectionFromSocketInfo: failed to parse src IP %s: %v", socketInfo.SrcIP, err)
-		return nil
-	}
-
-	dst := netaddr.IPPortFrom(dstIP, socketInfo.DstPort)
-	src := netaddr.IPPortFrom(srcIP, socketInfo.SrcPort)
-
-	// Resolve workloads
-	srcWorkload := c.ip_resolver.ResolveSource(src.IP().String(), c.srcWorkload)
-	dstWorkload := c.ip_resolver.ResolveIP(dst.IP().String())
-	actualDstWorkload := c.ip_resolver.ResolveActualIP(dst.IP().String())
-
-	// Try to get DNS domain for destination
-	domain := c.registry.getDomain(dst.IP())
-
-	// Create destination key
-	key := common.NewDestinationKey(dst, dst, domain, dstWorkload, actualDstWorkload)
-
-	// Create connection
-	connection := &ActiveConnection{
-		DestinationKey: key,
-		Pid:            pid,
-		Fd:             fd,
-		Timestamp:      0, // We don't have timestamp from socket info
-		srcWorkload:    srcWorkload,
+func (c *Container) createConnectionFromSocketInfo(pid uint32, fd uint64, timestamp uint64, socketInfo *ebpftracer.SocketInfo) (conn *ActiveConnection, filtered bool) {
+	connection, filtered := c.connectionFromSocketInfo(pid, fd, timestamp, socketInfo)
+	if connection == nil {
+		return nil, filtered
 	}
 
 	// Store in connectionsByPidFd for future L7 events on same connection
 	k := PidFd{Pid: pid, Fd: fd}
 	if !c.canTrackConnection(k) {
 		ConnectionCapDropsTotal.Inc()
-		return nil
+		return nil, false
 	}
 	c.connectionsByPidFd[k] = connection
 
-	klog.V(3).Infof("L7_CONN_CREATED_FROM_SOCKET: pid=%d fd=%d src=%s dst=%s domain=%v",
-		pid, fd, src, dst, domain)
+	klog.V(3).Infof("L7_CONN_CREATED_FROM_SOCKET: pid=%d fd=%d dst=%s actual_dst=%s",
+		pid, fd, connection.dst, connection.DestinationKey.ActualDestinationIfKnown())
 
-	return connection
+	return connection, false
+}
+
+// connectionFromSocketInfo builds the connection an L7 event's socket tuple
+// describes, without tracking it. filtered is true for a connection the agent
+// does not track.
+func (c *Container) connectionFromSocketInfo(pid uint32, fd uint64, timestamp uint64, socketInfo *ebpftracer.SocketInfo) (conn *ActiveConnection, filtered bool) {
+	if socketInfo == nil || !socketInfo.Valid {
+		return nil, false
+	}
+	// connectionKey applies the same filter below; checking it first skips
+	// the parsing and the kernel map lookup for the commonest case. A TLS
+	// server's accepted sockets have a client's ephemeral port as their
+	// destination, are never tracked, and come through here on every event.
+	if common.PortFilter.ShouldBeSkipped(socketInfo.DstPort) {
+		return nil, true
+	}
+
+	dst, ok := socketDestination(socketInfo)
+	if !ok {
+		klog.V(2).Infof("connectionFromSocketInfo: failed to parse dst IP %s", socketInfo.DstIP)
+		return nil, false
+	}
+
+	// Parse source IP
+	srcIP, err := netaddr.ParseIP(socketInfo.SrcIP)
+	if err != nil {
+		klog.V(2).Infof("connectionFromSocketInfo: failed to parse src IP %s: %v", socketInfo.SrcIP, err)
+		return nil, false
+	}
+	src := netaddr.IPPortFrom(srcIP, socketInfo.SrcPort)
+
+	// The socket holds the address the application connected to, before any
+	// NAT: a service's ClusterIP, not the pod behind it. The kernel records the
+	// translation per local address from conntrack, as the open event's
+	// actual destination does. It holds TCP connections only and is keyed by
+	// local address alone, so for any other socket it can only hold an
+	// earlier TCP connection's, from whatever socket last had the same local
+	// port: DNS queries were labelled with that connection's server. The
+	// socket's type decides, not the path the event took here, since a UDP
+	// socket reaches this through more than one.
+	var actualDst netaddr.IPPort
+	if socketInfo.Type == ebpftracer.SockStream {
+		actualDst, _ = c.registry.actualDestination(src)
+	}
+	// Same filters and labels as a connection seen opening: without them,
+	// traffic to ignored destinations was tracked through this path alone.
+	key, srcWorkload, _, ok := c.connectionKey(c.processes[pid], src, dst, actualDst)
+	if !ok {
+		return nil, true
+	}
+
+	return &ActiveConnection{
+		DestinationKey: key,
+		Pid:            pid,
+		Fd:             fd,
+		// The kernel's timestamp for this connection, from the event. Without
+		// it every later event on the connection failed the timestamp check
+		// in onL7RequestWithResult and was dropped.
+		Timestamp:   timestamp,
+		srcWorkload: srcWorkload,
+		dst:         dst,
+	}, false
+}
+
+// socketDestination returns the destination of an L7 event's socket tuple.
+func socketDestination(si *ebpftracer.SocketInfo) (netaddr.IPPort, bool) {
+	if si == nil || !si.Valid {
+		return netaddr.IPPort{}, false
+	}
+	ip, err := netaddr.ParseIP(si.DstIP)
+	if err != nil {
+		return netaddr.IPPort{}, false
+	}
+	return netaddr.IPPortFrom(ip, si.DstPort), true
+}
+
+// isSocket reports whether conn is the socket an L7 event's tuple, read from
+// the fd as the event happened, describes. The kernel reuses an fd number as
+// soon as its socket is closed, so the entry tracked for a pid and fd can be
+// an earlier socket's: L7 events are handled as they come, connection events
+// later. It is true when there is nothing to compare, with no tuple or with
+// a connection whose address is unknown.
+func (conn *ActiveConnection) isSocket(si *ebpftracer.SocketInfo) bool {
+	if si == nil || !si.Valid || conn.dst.IP().IsZero() {
+		return true
+	}
+	// The port is enough to tell most reuses apart without parsing the IP.
+	if si.DstPort != conn.dst.Port() {
+		return false
+	}
+	dst, ok := socketDestination(si)
+	if !ok {
+		return true
+	}
+	return dst.IP().Unmap() == conn.dst.IP().Unmap()
 }
 
 // canTrackConnection reports whether pid+fd k may be added to
@@ -1013,6 +1209,12 @@ func (c *Container) onL7RequestWithResult(pid uint32, fd uint64, timestamp uint6
 		}
 		pidFd := PidFd{Pid: pid, Fd: fd}
 		conn := c.connectionsByPidFd[pidFd]
+		if conn != nil && !conn.isSocket(socketInfo) {
+			// An earlier socket on this fd. Naming its address after this
+			// ClientHello's host is how a resolver came to be named after
+			// whatever host was connected to right after resolving it.
+			conn = nil
+		}
 		destIP := netaddr.IP{}
 		if conn != nil {
 			destIP = conn.DestinationKey.ActualDestinationIfKnown().IP()
@@ -1051,19 +1253,40 @@ func (c *Container) onL7RequestWithResult(pid uint32, fd uint64, timestamp uint6
 	c.detectLLMEndpoint(pid, fd, timestamp, r, socketInfo)
 
 	conn := c.connectionsByPidFd[PidFd{Pid: pid, Fd: fd}]
+	if r.Protocol == l7.ProtocolDNS && socketInfo != nil && socketInfo.Valid &&
+		(conn == nil || !conn.isSocket(socketInfo)) {
+		// DNS over UDP is never tracked: a UDP socket has no close event, so
+		// its entry would outlive it and be taken for the next socket on its
+		// fd, usually the connection to the address just resolved. For the
+		// same reason an entry on the fd that is not this socket is an
+		// earlier socket's. The query takes its connection from its own tuple.
+		var filtered bool
+		if conn, filtered = c.connectionFromSocketInfo(pid, fd, timestamp, socketInfo); conn == nil {
+			if !filtered {
+				dropL7Event(c.id, "unknown_connection", pid, fd, r, socketInfo)
+			}
+			return nil, L7RequestProcessed
+		}
+	}
 	if conn == nil {
 		// TCP connection tracking failed - common for Go TLS due to goroutine thread switching
 		// Try to create connection from socket info extracted directly from fd in eBPF
 		if socketInfo != nil && socketInfo.Valid {
 			klog.V(3).Infof("L7_CREATING_CONN_FROM_SOCKET_INFO: pid=%d fd=%d dst=%s:%d container=%s",
 				pid, fd, socketInfo.DstIP, socketInfo.DstPort, c.id)
-			conn = c.createConnectionFromSocketInfo(pid, fd, socketInfo)
+			var filtered bool
+			if conn, filtered = c.createConnectionFromSocketInfo(pid, fd, timestamp, socketInfo); filtered {
+				// A connection the agent does not track (an ignored
+				// destination, loopback, a filtered port).
+				return nil, L7RequestProcessed
+			}
 		}
 
 		if conn == nil {
 			// HTTP/2 frames cannot be parsed out of order, which is what a
 			// retry would deliver them as.
 			if r.Protocol == l7.ProtocolHTTP2 {
+				dropL7Event(c.id, unknownConnectionReason(socketInfo), pid, fd, r, socketInfo)
 				return nil, L7RequestProcessed
 			}
 			klog.V(3).Infof("L7_EVENT_CONN_NOT_FOUND: pid=%d fd=%d container=%s num_connections=%d",
@@ -1071,9 +1294,35 @@ func (c *Container) onL7RequestWithResult(pid uint32, fd uint64, timestamp uint6
 			return nil, L7RequestConnNotFound
 		}
 	}
+	if timestamp != 0 && conn.Timestamp != timestamp && timestamp > conn.Timestamp {
+		// A newer connection on a reused fd whose open event has not been
+		// handled yet: L7 events come through a ring buffer that is read at
+		// once, connection events through per-CPU buffers read on a timer.
+		// The tracked entry is its closed predecessor, so take the
+		// connection from the event's own socket tuple instead.
+		if prev := conn; socketInfo != nil && socketInfo.Valid {
+			fresh, filtered := c.createConnectionFromSocketInfo(pid, fd, timestamp, socketInfo)
+			if fresh == nil && !filtered {
+				dropL7Event(c.id, "unknown_connection", pid, fd, r, socketInfo)
+				return nil, L7RequestProcessed
+			}
+			prev.Closed = time.Now()
+			// Its HTTP/2 parser too: the new connection must not decode its
+			// headers against the old one's HPACK table.
+			delete(c.googleHTTP2Parsers, PidFd{Pid: pid, Fd: fd})
+			if filtered {
+				return nil, L7RequestProcessed
+			}
+			conn = fresh
+		} else if r.Protocol != l7.ProtocolHTTP2 {
+			// No tuple to go on: retry, the open event is on its way.
+			return nil, L7RequestConnNotFound
+		}
+	}
 	if timestamp != 0 && conn.Timestamp != timestamp {
 		klog.V(5).Infof("L7_EVENT_TIMESTAMP_MISMATCH: pid=%d fd=%d event_ts=%d conn_ts=%d protocol=%d",
 			pid, fd, timestamp, conn.Timestamp, r.Protocol)
+		dropL7Event(c.id, "stale_connection", pid, fd, r, socketInfo)
 		return nil, L7RequestTimestampMismatch
 	}
 
@@ -1238,14 +1487,12 @@ func (c *Container) onL7RequestWithResult(pid uint32, fd uint64, timestamp uint6
 		// connection a parser whose HPACK dynamic table belongs to the previous
 		// one. Count that rather than assume it does or does not happen.
 		//
-		// Only comparable when both sides carry a real timestamp. A parser created
-		// for a connection userspace never tracked has none, and
-		// createConnectionFromSocketInfo sets Timestamp: 0 because the socket tuple
-		// carries no timestamp. Comparing either against a real value would report
-		// a reuse that never happened, in both directions. The cost is that reuse
-		// is undetectable for socket-info-derived connections — undercounting is
-		// the right failure here, since this counter exists to decide whether the
-		// mechanism matters at all.
+		// Only comparable when both sides carry a real timestamp. Events from
+		// sockets the kernel never tracked carry none, and neither do
+		// connections made from them. Comparing either against a real value
+		// would report a reuse that never happened, in both directions.
+		// Undercounting is the right failure here, since this counter exists to
+		// decide whether the mechanism matters at all.
 		if conn.Timestamp != 0 {
 			if parser.ConnTimestamp != 0 && parser.ConnTimestamp != conn.Timestamp {
 				Http2ParserStaleReuseTotal.WithLabelValues(h2DestClass).Inc()
@@ -1257,6 +1504,11 @@ func (c *Container) onL7RequestWithResult(pid uint32, fd uint64, timestamp uint6
 		var missing uint64
 		if r.PayloadSize > uint64(len(r.Payload)) {
 			missing = r.PayloadSize - uint64(len(r.Payload))
+		}
+		// Events of this connection the kernel could not deliver (its ring
+		// buffer was full) leave a gap the parser cannot see in the bytes.
+		if r.LostBefore != 0 {
+			parser.Lost(r.LostBefore)
 		}
 		requests := parser.Parse(r.Method, r.Payload, r.KernelTime, missing)
 
@@ -1379,10 +1631,11 @@ func (c *Container) onL7RequestWithResult(pid uint32, fd uint64, timestamp uint6
 	case l7.ProtocolClickhouse:
 		// Update stats for Clickhouse
 		c.l7Stats.observe(r.Protocol, r.Status.String(), "", "", r.Duration, conn.DestinationKey, conn.srcWorkload, r, "")
-		query := l7.ParseClickhouse(r.Payload)
-		if query == "" {
+		query, ok := l7.ParseClickhouse(r.Payload)
+		switch {
+		case !ok:
 			c.trackParseFail(conn, pid, fd, r.Protocol)
-		} else {
+		case query != "":
 			conn.parseFailCount = 0
 		}
 		if trace != nil {
@@ -1529,12 +1782,16 @@ func (c *Container) onRetransmission(src netaddr.IPPort, dst netaddr.IPPort) boo
 	return true
 }
 
-func (c *Container) updateDelays() {
+// updateDelays refreshes the per-process CPU and disk delay counters and
+// returns the processes whose pid no longer exists.
+func (c *Container) updateDelays() map[uint32]*Process {
 	// Get a snapshot of PIDs under read lock to avoid concurrent map access
 	c.lock.RLock()
 	pids := make([]uint32, 0, len(c.processes))
-	for pid := range c.processes {
+	procs := make(map[uint32]*Process, len(c.processes))
+	for pid, p := range c.processes {
 		pids = append(pids, pid)
+		procs[pid] = p
 	}
 	c.lock.RUnlock()
 
@@ -1545,9 +1802,18 @@ func (c *Container) updateDelays() {
 		diskDelay time.Duration
 	}
 	pidStats := make([]pidDelayStats, 0, len(pids))
+	var dead map[uint32]*Process
 	for _, pid := range pids {
 		stats, err := TaskstatsTGID(pid)
 		if err != nil {
+			// Only a pid that is gone is dead: a failed netlink call for a
+			// live process would otherwise close its uprobes.
+			if _, statErr := os.Stat(proc.Path(pid)); os.IsNotExist(statErr) {
+				if dead == nil {
+					dead = map[uint32]*Process{}
+				}
+				dead[pid] = procs[pid]
+			}
 			continue
 		}
 		pidStats = append(pidStats, pidDelayStats{
@@ -1568,6 +1834,26 @@ func (c *Container) updateDelays() {
 		c.delaysByPid[ps.pid] = d
 	}
 	c.lock.Unlock()
+	return dead
+}
+
+// youngerThan reports whether the container has existed for less than d,
+// counted from its earliest process start or from when the agent found it,
+// whichever is earlier, until now or until it became a zombie. Counting from
+// discovery keeps a restarted unit, whose startedAt moves to the new
+// process, from disappearing for d after every restart.
+func (c *Container) youngerThan(d time.Duration) bool {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	since := c.startedAt
+	if since.IsZero() || c.createdAt.Before(since) {
+		since = c.createdAt
+	}
+	end := time.Now()
+	if !c.zombieAt.IsZero() && c.zombieAt.Before(end) {
+		end = c.zombieAt
+	}
+	return end.Sub(since) < d
 }
 
 func (c *Container) updateNodejsStats(s NodejsStatsUpdate) {
@@ -1575,7 +1861,12 @@ func (c *Container) updateNodejsStats(s NodejsStatsUpdate) {
 	defer c.lock.Unlock()
 
 	p := c.processes[s.Pid]
-	if p == nil || p.nodejsPrevStats == nil {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.nodejsPrevStats == nil {
 		return
 	}
 	if delta := s.Stats.EventLoopBlockedTime - p.nodejsPrevStats.EventLoopBlockedTime; delta > 0 {
@@ -1592,7 +1883,12 @@ func (c *Container) updatePythonStats(s PythonStatsUpdate) {
 	defer c.lock.Unlock()
 
 	p := c.processes[s.Pid]
-	if p == nil || p.pythonPrevStats == nil {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pythonPrevStats == nil {
 		return
 	}
 	if delta := s.Stats.ThreadLockWaitTime - p.pythonPrevStats.ThreadLockWaitTime; delta > 0 {
@@ -1605,19 +1901,45 @@ func (c *Container) updatePythonStats(s PythonStatsUpdate) {
 }
 
 func (c *Container) getMounts() map[string]map[string]*proc.FSStat {
+	// c.processes and c.mounts are mutated by the handleEvents goroutine
+	// (onFileOpen), so both are read and updated under c.lock.
+	c.lock.RLock()
 	if len(c.mounts) == 0 {
+		c.lock.RUnlock()
 		return nil
 	}
-	// Copy pids under read lock — c.processes is mutated by handleEvents goroutine
-	c.lock.RLock()
 	pids := make([]uint32, 0, len(c.processes))
 	for pid := range c.processes {
 		pids = append(pids, pid)
 	}
 	c.lock.RUnlock()
 
-	res := map[string]map[string]*proc.FSStat{}
+	// Drop mounts that are gone from the container's mount namespace, so a
+	// remounted volume is not reported twice (stale + current entry).
+	var current map[string]proc.MountInfo
+	for _, pid := range pids {
+		if current = proc.GetMountInfo(pid); current != nil {
+			break
+		}
+	}
+	c.lock.Lock()
+	if len(current) > 0 {
+		for mntId := range c.mounts {
+			if mi, ok := current[mntId]; ok {
+				c.mounts[mntId] = mi
+			} else {
+				delete(c.mounts, mntId)
+			}
+		}
+	}
+	mounts := make([]proc.MountInfo, 0, len(c.mounts))
 	for _, mi := range c.mounts {
+		mounts = append(mounts, mi)
+	}
+	c.lock.Unlock()
+
+	res := map[string]map[string]*proc.FSStat{}
+	for _, mi := range mounts {
 		var stat *proc.FSStat
 		for _, pid := range pids {
 			s, err := proc.StatFS(proc.Path(pid, "root", mi.MountPoint))
@@ -1784,6 +2106,27 @@ func (c *Container) ping() map[netaddr.IP]float64 {
 	return rtt
 }
 
+// logsK8sContainer is what the log emitter needs to label a Kubernetes container's
+// records, or nil for any other container. Names come from the runtime's pod labels:
+// a CronJob container's id carries the job's name, not the pod's.
+func (c *Container) logsK8sContainer() *logs.K8sContainer {
+	if c.metadata == nil {
+		return nil
+	}
+	pod := c.metadata.labels["io.kubernetes.pod.name"]
+	if pod == "" {
+		return nil
+	}
+	namespace := c.metadata.labels["io.kubernetes.pod.namespace"]
+	k := &logs.K8sContainer{Namespace: namespace, Pod: pod, Container: c.metadata.labels["io.kubernetes.container.name"]}
+	if c.ip_resolver != nil {
+		k.Owners = func(cacheOnly bool) ([]common.PodOwner, bool) {
+			return c.ip_resolver.ResolvePodOwnerChain(pod, namespace, cacheOnly)
+		}
+	}
+	return k
+}
+
 func (c *Container) runLogParser(logPath string) {
 	if *flags.DisableLogParsing {
 		return
@@ -1809,13 +2152,12 @@ func (c *Container) runLogParser(logPath string) {
 			return
 		}
 		ch := make(chan logparser.LogEntry)
-		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId), multilineCollectorTimeout, *flags.LogPatternsPerContainer, sensitiveCfg)
 		reader, err := logs.NewTailReader(proc.HostPath(logPath), ch)
 		if err != nil {
 			klog.Warningln(err)
-			parser.Stop()
 			return
 		}
+		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), reader.Source()), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg, logs.ParserOptions()...)
 		klog.InfoS("started logparser for container", c.id, "log", logPath)
 		klog.InfoS("started varlog logparser", "cg", c.cgroup.Id, "log", logPath)
 		c.logParsers[logPath] = &LogParser{parser: parser, stop: reader.Stop}
@@ -1829,7 +2171,7 @@ func (c *Container) runLogParser(logPath string) {
 			klog.Warningln(err)
 			return
 		}
-		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId), multilineCollectorTimeout, *flags.LogPatternsPerContainer, sensitiveCfg)
+		parser := logparser.NewParser(ch, nil, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), nil), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg, logs.ParserOptions()...)
 		stop := func() {
 			JournaldUnsubscribe(c.metadata.systemd.Unit)
 		}
@@ -1846,13 +2188,12 @@ func (c *Container) runLogParser(logPath string) {
 			delete(c.logParsers, "stdout/stderr")
 		}
 		ch := make(chan logparser.LogEntry)
-		parser := logparser.NewParser(ch, c.metadata.logDecoder, logs.OtelLogEmitter(containerId), multilineCollectorTimeout, *flags.LogPatternsPerContainer, sensitiveCfg)
 		reader, err := logs.NewTailReader(proc.HostPath(c.metadata.logPath), ch)
 		if err != nil {
 			klog.Warningln(err)
-			parser.Stop()
 			return
 		}
+		parser := logparser.NewParser(ch, c.metadata.logDecoder, logs.OtelLogEmitter(containerId, c.logsK8sContainer(), reader.Source()), multilineCollectorTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, logs.PatternExtractionRateLimiter(), sensitiveCfg, logs.ParserOptions()...)
 		klog.InfoS("started logparser for container", c.id, "log", c.metadata.logPath)
 		klog.InfoS("started container logparser", "cg", c.cgroup.Id)
 		c.logParsers["stdout/stderr"] = &LogParser{parser: parser, stop: reader.Stop}
@@ -1876,7 +2217,12 @@ func (c *Container) gc(now time.Time) {
 		}
 		for _, s := range sockets {
 			if s.Listen {
-				listens[s.SAddr] = s.Inode
+				// onListenOpen does not track a listen on a filtered port,
+				// so revalidateListens would find it missing on every pass:
+				// a warning and a read of every process's fds each time.
+				if !common.PortFilter.ShouldBeSkipped(s.SAddr.Port()) {
+					listens[s.SAddr] = s.Inode
+				}
 			} else {
 				established[ConnectionKey{src: s.SAddr, dst: s.DAddr}] = struct{}{}
 			}
@@ -2026,28 +2372,123 @@ const (
 	openSslRecheckInterval = 10 * time.Second
 )
 
-func (c *Container) attachTlsUprobes(tracer *ebpftracer.Tracer, pid uint32) {
+// tlsExeRecheckInterval bounds how often a process's executable is re-read to
+// catch an exec whose event was lost (see recheckTlsAfterExec).
+const tlsExeRecheckInterval = 10 * time.Second
+
+// ensureProcess returns the process, registering it if its start event has
+// not been handled yet. Socket and exec events often come first: they arrive
+// on other buffers or CPUs. Waiting for the start event dropped the
+// connection (onConnectionOpen ignores unknown pids) and left a short-lived
+// process's first TLS calls, often all of them, unprobed.
+func (c *Container) ensureProcess(pid uint32) *Process {
+	c.lock.RLock()
+	p := c.processes[pid]
+	c.lock.RUnlock()
+	if p != nil {
+		return p
+	}
+	return c.onProcessStart(pid)
+}
+
+// attachTlsUprobes is called for every new connection or listening socket
+// (newSocket) and periodically for processes with open connections.
+func (c *Container) attachTlsUprobes(tracer *ebpftracer.Tracer, pid uint32, newSocket bool) {
 	p := c.processes[pid]
 	if p == nil {
+		if newSocket {
+			// ensureProcess could not register it: the process is gone.
+			countTLSAttach("-", "not_registered")
+		}
 		return
 	}
+	c.recheckTlsAfterExec(p)
 	if !p.openSslUprobesChecked && time.Since(p.openSslLastCheck) >= openSslRecheckInterval {
 		p.openSslLastCheck = time.Now()
 		p.openSslChecks++
-		openSslUprobes := tracer.AttachOpenSslUprobes(pid)
-		p.uprobes = append(p.uprobes, openSslUprobes...)
-		p.openSslUprobesChecked = len(openSslUprobes) > 0 || p.openSslChecks >= openSslMaxChecks
+		links, result := tracer.AttachOpenSslUprobes(pid)
+		countTLSAttach("openssl", result)
+		p.addUprobes(links)
+		p.tlsAttached = p.tlsAttached || len(links) > 0
+		p.openSslUprobesChecked = len(links) > 0 || p.openSslChecks >= openSslMaxChecks
 	}
-	if !p.goTlsUprobesChecked {
-		uprobes, isGolangApp := tracer.AttachGoTlsUprobes(pid)
-		p.isGolangApp = isGolangApp
-		p.uprobes = append(p.uprobes, uprobes...)
-		p.goTlsUprobesChecked = true
+	c.attachGoTls(tracer, p)
+}
+
+// attachGoTls probes the process's Go TLS functions, once per program image.
+func (c *Container) attachGoTls(tracer *ebpftracer.Tracer, p *Process) {
+	if p.goTlsUprobesChecked {
+		return
+	}
+	p.tlsExe, _ = exeIdentityOf(p.Pid)
+	p.tlsExeName, _ = os.Readlink(proc.Path(p.Pid, "exe"))
+	p.tlsExeCheckedAt = time.Now()
+	links, isGolangApp, result := tracer.AttachGoTlsUprobes(p.Pid)
+	countTLSAttach("go", result)
+	p.setGolang(isGolangApp)
+	p.addUprobes(links)
+	p.tlsAttached = p.tlsAttached || len(links) > 0
+	p.goTlsUprobesChecked = true
+}
+
+// onProcessExec handles a process replacing its image. Its Go TLS probes are
+// attached now rather than at its first connection, which a short-lived
+// program often makes before its connect event is handled. OpenSSL is left
+// to the first connection: the dynamic loader maps the libraries after the
+// exec, so they are not there yet.
+func (c *Container) onProcessExec(tracer *ebpftracer.Tracer, pid uint32) {
+	p := c.ensureProcess(pid)
+	if p == nil {
+		return
+	}
+	if p.goTlsUprobesChecked {
+		exe, err := exeIdentityOf(pid)
+		if err != nil || exe == p.tlsExe {
+			// Gone, or a connection was handled first and already probed
+			// this image.
+			return
+		}
+		c.resetTlsForNewImage(p)
+	}
+	c.attachGoTls(tracer, p)
+}
+
+// recheckTlsAfterExec catches an exec whose event was lost (onProcessExec
+// handles the rest): a process that runs a different binary than the one it
+// was probed for is probed again.
+func (c *Container) recheckTlsAfterExec(p *Process) {
+	if !p.goTlsUprobesChecked || time.Since(p.tlsExeCheckedAt) < tlsExeRecheckInterval {
+		return
+	}
+	p.tlsExeCheckedAt = time.Now()
+	exe, err := exeIdentityOf(p.Pid)
+	if err != nil || exe == p.tlsExe {
+		return
+	}
+	c.resetTlsForNewImage(p)
+}
+
+// resetTlsForNewImage forgets what was probed for the process's previous
+// image: those probes point into a binary the process no longer runs.
+func (c *Container) resetTlsForNewImage(p *Process) {
+	p.dropUprobes()
+	if p.golang() {
+		c.registry.tracer.ReleaseGoTLSOffsets(p.Pid)
+	}
+	p.tlsAttached = false
+	p.goTlsUprobesChecked = false
+	p.openSslUprobesChecked = false
+	p.openSslChecks = 0
+	p.openSslLastCheck = time.Time{}
+}
+
+func countTLSAttach(lib string, result ebpftracer.TLSAttachResult) {
+	if result != ebpftracer.TLSAttachNotApplicable {
+		TLSAttachTotal.WithLabelValues(lib, string(result)).Inc()
 	}
 }
 
-func resolveFd(pid uint32, fd uint64) (mntId string, logPath string) {
-	info := proc.GetFdInfo(pid, fd)
+func resolveFd(info *proc.FdInfo) (mntId string, logPath string) {
 	if info == nil {
 		return
 	}
@@ -2098,4 +2539,41 @@ func sampleString(v interface{}) string {
 		return s
 	}
 	return ""
+}
+
+// logFilesScanInterval bounds how often findLogFiles runs for a process: one
+// that opens its log for every write (PHP's error_log, a shell's >>) would
+// otherwise have all its fds read on every write.
+const logFilesScanInterval = 10 * time.Second
+
+func (c *Container) logFilesScanDue(pid uint32) bool {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	p := c.processes[pid]
+	if p == nil {
+		return true
+	}
+	now := time.Now()
+	if now.Sub(p.logFilesScannedAt) < logFilesScanInterval {
+		return false
+	}
+	p.logFilesScannedAt = now
+	return true
+}
+
+func findLogFiles(pid uint32) []string {
+	fds, err := proc.ReadFds(pid)
+	if err != nil {
+		return nil
+	}
+	var res []string
+	for _, fd := range fds {
+		if !strings.HasPrefix(fd.Dest, "/var/log/") {
+			continue
+		}
+		if _, logPath := resolveFd(proc.GetFdInfo(pid, fd.Fd)); logPath != "" {
+			res = append(res, logPath)
+		}
+	}
+	return res
 }

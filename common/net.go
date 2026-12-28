@@ -9,6 +9,7 @@ import (
 
 	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/gobwas/glob"
+	"golang.org/x/net/publicsuffix"
 	"inet.af/netaddr"
 	"k8s.io/klog/v2"
 )
@@ -36,24 +37,9 @@ func init() {
 	}
 	if r := flags.EphemeralPortRange; r != nil && *r != "" {
 		klog.Infoln("ephemeral-port-range:", *r)
-		parts := strings.Split(*r, "-")
-		if len(parts) != 2 {
-			klog.Exitf("invalid port range: %s", *r)
-		}
-		from, err := strconv.ParseUint(parts[0], 10, 16)
-		if err != nil {
-			klog.Exitf("invalid port range: %s", *r)
-		}
-		to, err := strconv.ParseUint(parts[1], 10, 16)
-		if err != nil {
-			klog.Exitf("invalid port range: %s", *r)
-		}
-		if from > to {
-			klog.Exitf("invalid port range: %s", *r)
-		}
-		PortFilter = &portFilter{
-			from: uint16(from),
-			to:   uint16(to),
+		var err error
+		if PortFilter, err = newPortFilter(*r); err != nil {
+			klog.Exitln(err)
 		}
 	}
 	var err error
@@ -121,16 +107,58 @@ func (f connectionFilter) ShouldBeSkipped(dst, actualDst netaddr.IP) bool {
 	return true
 }
 
-type portFilter struct {
+type portRange struct {
 	from uint16
 	to   uint16
+}
+
+type portFilter struct {
+	ranges []portRange
+}
+
+func newPortFilter(s string) (*portFilter, error) {
+	f := &portFilter{}
+	for _, r := range strings.Fields(strings.ReplaceAll(s, ",", " ")) {
+		from, to, ok := strings.Cut(r, "-")
+		if !ok {
+			return nil, fmt.Errorf("invalid port range: %s", r)
+		}
+		f1, err := strconv.ParseUint(from, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("invalid port range: %s", r)
+		}
+		t1, err := strconv.ParseUint(to, 10, 16)
+		if err != nil {
+			return nil, fmt.Errorf("invalid port range: %s", r)
+		}
+		if f1 > t1 {
+			return nil, fmt.Errorf("invalid port range: %s", r)
+		}
+		f.ranges = append(f.ranges, portRange{from: uint16(f1), to: uint16(t1)})
+	}
+	if len(f.ranges) == 0 {
+		return nil, fmt.Errorf("invalid port range: %s", s)
+	}
+	return f, nil
+}
+
+var wellKnownPorts = map[uint16]struct{}{
+	50051: {}, // gRPC
 }
 
 func (f *portFilter) ShouldBeSkipped(port uint16) bool {
 	if f == nil {
 		return false
 	}
-	return port >= f.from && port <= f.to
+	if _, ok := wellKnownPorts[port]; ok {
+		return false
+	}
+	for _, r := range f.ranges {
+		if port >= r.from && port <= r.to {
+			return true
+		}
+	}
+	return false
 }
 
 type HostPort struct {
@@ -361,6 +389,42 @@ func NormalizeFQDN(fqdn string, requestType string) string {
 	return fqdn
 }
 
+// CollapseSearchPath names a failed lookup after the name the application
+// asked for. A resolver tries a name that is not fully qualified with each
+// search domain appended in turn (in a Kubernetes pod <ns>.svc.<cluster
+// domain>, svc.<cluster domain>, <cluster domain>, then the node's own), and
+// all but at most one attempt fail. Each failed attempt was a domain label of
+// its own, up to six series for every name an application resolved, and they
+// filled the per-container domain cap. A failed name that is already complete
+// before its last labels, at a "svc" label or at a public top-level domain, is
+// cut at the first of them; NormalizeFQDN does this for a few top-level
+// domains whatever the result. A namespace named like a top-level domain is
+// cut one label early, which still leaves one label for the name. Only failed
+// lookups are cut: a name that resolved is the one asked for.
+func CollapseSearchPath(fqdn string) string {
+	start, labels := 0, 0
+	for i := 0; i < len(fqdn)-1; i++ {
+		if fqdn[i] != '.' {
+			continue
+		}
+		label := fqdn[start:i]
+		start = i + 1
+		labels++
+		if labels >= 2 && (label == "svc" || isPublicTLD(label)) {
+			return fqdn[:i] + ".search_path_suffix"
+		}
+	}
+	return fqdn
+}
+
+// isPublicTLD reports whether label is a top-level domain of the public DNS.
+// Names under the private ones that search domains end in (local, internal)
+// are not.
+func isPublicTLD(label string) bool {
+	_, icann := publicsuffix.PublicSuffix(label)
+	return icann
+}
+
 // WithResolvedDomain swaps an IP-named destination for its DNS name. As in
 // NewDestinationKey, a side that already resolved to a k8s workload keeps its
 // own name; the FQDN is still carried by the `destination` label.
@@ -384,7 +448,7 @@ func (dk DestinationKey) GetActualDestinationWorkload() Workload {
 }
 
 type httpFilter struct {
-	globs []glob.Glob
+	globs []*glob.Pattern
 }
 
 func newHttpFilter(patterns []string) (*httpFilter, error) {

@@ -1,19 +1,27 @@
 package containers
 
 import (
+	"net"
+	"strconv"
+
+	"github.com/coroot/coroot-node-agent/ebpftracer"
 	"github.com/coroot/coroot-node-agent/ebpftracer/l7"
+	lru "github.com/hashicorp/golang-lru/v2"
 	"github.com/prometheus/client_golang/prometheus"
+	"k8s.io/klog/v2"
 )
 
 var (
-	// HPACKDecodeErrorsTotal counts HPACK decode failures in the HTTP/2
-	// parser: the decoder's dynamic table no longer matches the peer's, as
-	// when the agent joined a long-lived connection mid-stream or missed a
-	// HEADERS frame.
+	// HPACKDecodeErrorsTotal counts HTTP/2 header blocks that were not valid
+	// HPACK, or decoded to pseudo-headers that cannot be right for their
+	// direction: the decoder's dynamic table had drifted from the peer's, as
+	// when a HEADERS frame was lost unnoticed. References to entries inserted
+	// before the agent joined the connection are not errors; they are counted
+	// as the hpack_partial stage of node_agent_http2_stage_total.
 	HPACKDecodeErrorsTotal = prometheus.NewCounter(
 		prometheus.CounterOpts{
 			Name: "node_agent_hpack_decode_errors_total",
-			Help: "Total HPACK decode errors in HTTP/2 parser (mid-stream join indicator)",
+			Help: "HTTP/2 header blocks that failed to decode or decoded to implausible headers; the decoder's table is reset",
 		},
 	)
 
@@ -119,9 +127,17 @@ var (
 	// inferred. Stages, in order:
 	//
 	//   stream_created   client HEADERS decoded, request object created
+	//   stream_evicted   a request still waiting for its response dropped to
+	//                    make room: the connection had too many such requests,
+	//                    nearly always ones whose response was lost
 	//   response_status  :status seen on the response
 	//   end_stream       END_STREAM flag seen (a frame flag, not HPACK)
 	//   completed        both of the above -> request emitted
+	//   events_lost      events of the connection were lost before this one
+	//                    (full ring buffer); that direction was resynchronized
+	//   hpack_partial    a header block referenced table entries the decoder
+	//                    does not hold (inserted before it joined or was
+	//                    reset); the other headers in it were decoded
 	//   hpack_error      HPACK block failed to decode; decoder reset
 	//
 	// A request is only emitted with BOTH response_status and end_stream, so
@@ -182,6 +198,69 @@ var (
 	)
 )
 
+// TLSAttachTotal counts attempts to attach TLS uprobes to a process, by
+// library (go, openssl; "-" when the process could not be registered) and
+// outcome (see ebpftracer.TLSAttachResult). A TLS capture gap used to be
+// visible only in logs at raised verbosity; a non-zero error,
+// attached_no_offsets or not_registered rate is that gap.
+var TLSAttachTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "node_agent_tls_attach_total",
+		Help: "Attempts to attach TLS uprobes to a process, by library and outcome",
+	},
+	[]string{"lib", "result"},
+)
+
+// L7EventsDroppedTotal counts L7 events discarded in the agent before any
+// protocol parsing: the connection or process they belong to was never
+// found, or the retry queue for such events was full. no_ip_socket marks
+// events on sockets the agent does not track (Unix sockets), not a loss. Events lost in the
+// kernel are counted separately (node_agent_l7_ringbuf_drops_total,
+// node_agent_tls_plaintext_dropped_total).
+var L7EventsDroppedTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "node_agent_l7_events_dropped_total",
+		Help: "L7 events dropped in the agent before protocol parsing, by reason, protocol and whether the payload is TLS plaintext",
+	},
+	[]string{"reason", "protocol", "tls"},
+)
+
+type l7DropLogKey struct {
+	container ContainerID
+	reason    string
+	protocol  l7.Protocol
+}
+
+// l7DropLogged keeps one log line per container, reason and protocol: the
+// counter says how many events are dropped, the line says where.
+var l7DropLogged, _ = lru.New[l7DropLogKey, struct{}](4096)
+
+// unknownConnectionReason names why an event's connection could not be found:
+// no_ip_socket when the event carries no IP socket tuple, as for gRPC over a
+// Unix socket, which the agent does not track; unknown_connection otherwise.
+func unknownConnectionReason(si *ebpftracer.SocketInfo) string {
+	if si == nil || !si.Valid {
+		return "no_ip_socket"
+	}
+	return "unknown_connection"
+}
+
+// dropL7Event counts an L7 event dropped before parsing and, the first time
+// for its container, reason and protocol, logs the process and destination.
+// container is empty when the event's process belongs to no known container.
+func dropL7Event(container ContainerID, reason string, pid uint32, fd uint64, req *l7.RequestData, si *ebpftracer.SocketInfo) {
+	L7EventsDroppedTotal.WithLabelValues(reason, protocolLabel(req.Protocol), strconv.FormatBool(req.TLS)).Inc()
+	if ok, _ := l7DropLogged.ContainsOrAdd(l7DropLogKey{container: container, reason: reason, protocol: req.Protocol}, struct{}{}); ok {
+		return
+	}
+	dst := "unknown"
+	if si != nil && si.Valid {
+		dst = net.JoinHostPort(si.DstIP, strconv.Itoa(int(si.DstPort)))
+	}
+	klog.Infof("L7 events dropped before parsing: reason=%s protocol=%s tls=%t container=%s pid=%d fd=%d dst=%s (logged once per container, reason and protocol)",
+		reason, protocolLabel(req.Protocol), req.TLS, container, pid, fd, dst)
+}
+
 // RegisterL7SelfMetrics registers the agent's L7 self-observability counters
 // and wires the l7-package callbacks that increment them.
 func RegisterL7SelfMetrics(reg prometheus.Registerer) {
@@ -196,6 +275,8 @@ func RegisterL7SelfMetrics(reg prometheus.Registerer) {
 		Http2StageTotal,
 		Http2FramesTotal,
 		Http2PayloadSizeTotal,
+		TLSAttachTotal,
+		L7EventsDroppedTotal,
 	)
 	// Hook the HTTP/2 parser's HPACK error path so we get a counter without
 	// l7 having to import prometheus.

@@ -19,10 +19,11 @@ var metrics = struct {
 	CPUDelay      *prometheus.Desc
 	ThrottledTime *prometheus.Desc
 
-	MemoryLimit *prometheus.Desc
-	MemoryRss   *prometheus.Desc
-	MemoryCache *prometheus.Desc
-	OOMKills    *prometheus.Desc
+	MemoryLimit      *prometheus.Desc
+	MemoryRss        *prometheus.Desc
+	MemoryCache      *prometheus.Desc
+	MemoryWorkingSet *prometheus.Desc
+	OOMKills         *prometheus.Desc
 
 	PsiCPU    *prometheus.Desc
 	PsiMemory *prometheus.Desc
@@ -58,6 +59,8 @@ var metrics = struct {
 	PythonThreadLockWaitTime   *prometheus.Desc
 	NodejsEventLoopBlockedTime *prometheus.Desc
 
+	TLSPlaintextDropped *prometheus.Desc
+
 	GpuUsagePercent       *prometheus.Desc
 	GpuMemoryUsagePercent *prometheus.Desc
 
@@ -72,10 +75,11 @@ var metrics = struct {
 	CPUDelay:      metric("container_resources_cpu_delay_seconds_total", "Total time duration processes of the container have been waiting for a CPU (while being runnable)"),
 	ThrottledTime: metric("container_resources_cpu_throttled_seconds_total", "Total time duration the container has been throttled"),
 
-	MemoryLimit: metric("container_resources_memory_limit_bytes", "Memory limit of the container"),
-	MemoryRss:   metric("container_resources_memory_rss_bytes", "Amount of physical memory used by the container (doesn't include page cache)"),
-	MemoryCache: metric("container_resources_memory_cache_bytes", "Amount of page cache memory allocated by the container"),
-	OOMKills:    metric("container_oom_kills_total", "Total number of times the container was terminated by the OOM killer"),
+	MemoryLimit:      metric("container_resources_memory_limit_bytes", "Memory limit of the container"),
+	MemoryRss:        metric("container_resources_memory_rss_bytes", "Amount of physical memory used by the container (doesn't include page cache)"),
+	MemoryCache:      metric("container_resources_memory_cache_bytes", "Amount of page cache memory allocated by the container"),
+	MemoryWorkingSet: metric("container_resources_memory_working_set_bytes", "Memory usage minus inactive page cache, as the kubelet reports it"),
+	OOMKills:         metric("container_oom_kills_total", "Total number of times the container was terminated by the OOM killer"),
 
 	PsiCPU:    metric("container_resources_cpu_pressure_waiting_seconds_total", "Total time in seconds tha the container were delayed due to CPU pressure", "kind"),
 	PsiMemory: metric("container_resources_memory_pressure_waiting_seconds_total", "Total time in seconds that the container were delayed due to memory pressure", "kind"),
@@ -112,6 +116,8 @@ var metrics = struct {
 
 	PythonThreadLockWaitTime:   metric("container_python_thread_lock_wait_time_seconds", "Time spent waiting acquiring GIL in seconds"),
 	NodejsEventLoopBlockedTime: metric("container_nodejs_event_loop_blocked_time_seconds_total", "Total time the Node.js event loop spent blocked"),
+
+	TLSPlaintextDropped: metric("container_tls_plaintext_dropped_total", "TLS plaintext seen by a library hook in the container's processes but not captured because its socket could not be determined, by reason", "reason"),
 
 	GpuUsagePercent:       metric("container_resources_gpu_usage_percent", "Percent of GPU compute resources used by the container", "gpu_uuid"),
 	GpuMemoryUsagePercent: metric("container_resources_gpu_memory_usage_percent", "Percent of GPU memory used by the container", "gpu_uuid"),

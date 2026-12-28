@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"golang.org/x/net/http2"
-	"golang.org/x/net/http2/hpack"
 	"k8s.io/klog/v2"
 )
 
@@ -106,8 +105,15 @@ const (
 	maxPendingHeaderBlockSize = 64 * 1024
 
 	// Max concurrent HTTP/2 streams tracked per connection.
-	// Prevents unbounded memory growth when responses never complete (orphan streams).
-	maxActiveRequests = 100
+	// Prevents unbounded memory growth when responses never complete (orphan
+	// streams); at the limit the oldest stream makes way (evictOldestRequest).
+	// It must exceed what one connection legitimately carries: gRPC clients
+	// multiplex long-polls (workflow and job-queue workers' polls, which get
+	// no response headers until the poll returns, up to a minute later) by
+	// the hundred over one connection, and at 100 live polls were evicted.
+	// Orphans are still reclaimed by the stream GC (http2DecoderGcInterval);
+	// a request costs ~200 bytes, so a full table is ~200 KB.
+	maxActiveRequests = 1000
 )
 
 type Http2FrameHeader struct {
@@ -163,8 +169,8 @@ type Http2Parser struct {
 	// frames, indefinitely, because the protocol is cached per connection.
 	sawValidFrame bool
 
-	clientDecoder  *hpack.Decoder
-	serverDecoder  *hpack.Decoder
+	clientDecoder  *hpackDecoder
+	serverDecoder  *hpackDecoder
 	activeRequests map[uint32]*Http2Request
 	lastGcTime     uint64
 
@@ -195,26 +201,88 @@ type Http2Parser struct {
 
 func NewHttp2Parser() *Http2Parser {
 	return &Http2Parser{
-		clientDecoder:  hpack.NewDecoder(4096, nil),
-		serverDecoder:  hpack.NewDecoder(4096, nil),
+		clientDecoder:  newHpackDecoder(),
+		serverDecoder:  newHpackDecoder(),
 		activeRequests: make(map[uint32]*Http2Request),
 		statuses:       make(map[uint32]Status),
 		grpcStatuses:   make(map[uint32]Status),
 	}
 }
 
-// resetDecoder creates a fresh HPACK decoder after an unrecoverable decode error.
-// This discards the dynamic table but preserves static table (indices 1-61) functionality.
-// Headers like :method (2,3), :path (4,5), :scheme (6,7), :status (8-14) remain decodable.
-// The dynamic table gradually rebuilds as the encoder sends new literal-with-indexing headers.
+// resetDecoder forgets a direction's HPACK dynamic table, when a header block
+// was lost or decoded to garbage and the table can no longer be trusted to
+// match the encoder's. The static table (indices 1-61) keeps working, and the
+// decoder converges on the encoder's table again as new entries are inserted:
+// see hpackDecoder.
 func (p *Http2Parser) resetDecoder(method Method) {
 	switch method {
 	case MethodHttp2ClientFrames:
-		p.clientDecoder = hpack.NewDecoder(4096, nil)
+		p.clientDecoder.reset()
 		p.clientDecoderDegraded = true
 	case MethodHttp2ServerFrames:
-		p.serverDecoder = hpack.NewDecoder(4096, nil)
+		p.serverDecoder.reset()
 		p.serverDecoderDegraded = true
+	}
+}
+
+// Lost tells the parser that events of its connection were not delivered
+// before the current one (l7.LostWrites: client frames, l7.LostReads: server
+// frames). Nothing in the bytes shows the gap: a frame cut by it would be
+// spliced onto unrelated bytes, and a header block in it took its HPACK
+// insertions with it, so later references would decode to the wrong
+// headers. That direction's partial frame and pending header block are
+// dropped and its table reset.
+func (p *Http2Parser) Lost(lost uint8) {
+	if lost&LostWrites != 0 {
+		p.clientPartialFrame, p.clientSkip, p.clientPendingHeaders = nil, 0, nil
+		p.resetDecoder(MethodHttp2ClientFrames)
+		p.stage("events_lost")
+	}
+	if lost&LostReads != 0 {
+		p.serverPartialFrame, p.serverSkip, p.serverPendingHeaders = nil, 0, nil
+		p.resetDecoder(MethodHttp2ServerFrames)
+		p.stage("events_lost")
+	}
+}
+
+// evictOldestRequest makes room for a new stream by dropping a request still
+// waiting for its response.
+//
+// The streams that fill the table are mostly ones whose response the parser
+// will never see: it was in a read cut short by truncation, or in an event
+// lost before it. They are only collected after http2DecoderGcInterval.
+// Refusing new streams until then dropped every request on a busy
+// connection for minutes, silently. A request without response headers goes
+// first, oldest first: one whose response was lost never gets them, while
+// the oldest stream overall is often a live long-lived one (a watch, a
+// bidirectional stream) that already has its headers and awaits its end.
+func (p *Http2Parser) evictOldestRequest() {
+	var victimId uint32
+	var victim *Http2Request
+	for id, r := range p.activeRequests {
+		if victim == nil || evictsBefore(r, victim) {
+			victimId, victim = id, r
+		}
+	}
+	if victim != nil {
+		delete(p.activeRequests, victimId)
+		p.stage("stream_evicted")
+	}
+}
+
+func evictsBefore(a, b *Http2Request) bool {
+	if a.hasResponseStatus != b.hasResponseStatus {
+		return !a.hasResponseStatus
+	}
+	return a.kernelTime < b.kernelTime
+}
+
+// dropPendingHeaders discards a header block still waiting for CONTINUATION
+// frames. Its insertions never reach the table, so the table is reset too.
+func (p *Http2Parser) dropPendingHeaders(method Method, pending **pendingHeaderBlock) {
+	if *pending != nil {
+		*pending = nil
+		p.resetDecoder(method)
 	}
 }
 
@@ -270,58 +338,69 @@ func extractHeaderBlockFragment(flags http2.Flags, framePayload []byte) []byte {
 }
 
 // decodeHeaderBlock processes a complete HPACK-encoded header block for a stream.
-// It sets up the emit function, writes the HPACK data to the decoder, and handles errors.
 func (p *Http2Parser) decodeHeaderBlock(
 	method Method,
 	streamId uint32,
 	endStream bool,
 	hpackData []byte,
-	decoder *hpack.Decoder,
+	decoder *hpackDecoder,
 	statuses map[uint32]Status,
 	grpcStatuses map[uint32]Status,
 	kernelTime uint64,
 ) {
+	// implausible is set when the block decodes to pseudo-headers that cannot
+	// be right for its direction: a sign the dynamic table has drifted from
+	// the encoder's because a block was lost unnoticed.
+	implausible := false
+	// created marks a client block on a stream not yet tracked; sawPseudo
+	// that it carried pseudo-headers.
+	created, sawPseudo := false, false
+	var req *Http2Request
+	var emit func(name, value string)
 	switch method {
 	case MethodHttp2ClientFrames:
-		req := p.activeRequests[streamId]
+		req = p.activeRequests[streamId]
 		if req == nil {
-			if len(p.activeRequests) >= maxActiveRequests {
-				// Too many active streams; set no-op emit so decoder.Write still
-				// processes the HPACK block (keeps dynamic table in sync) without
-				// dereferencing a nil request.
-				decoder.SetEmitFunc(func(hf hpack.HeaderField) {})
-				break
-			}
+			// Added to activeRequests once decoded, if it is a request: see
+			// below.
 			req = &Http2Request{
 				kernelTime: kernelTime,
 			}
-			p.activeRequests[streamId] = req
-			p.stage("stream_created")
+			created = true
 		}
-		decoder.SetEmitFunc(func(hf hpack.HeaderField) {
-			switch hf.Name {
+		emit = func(name, value string) {
+			if strings.HasPrefix(name, ":") {
+				sawPseudo = true
+			}
+			switch name {
 			case ":method":
-				if req.Method == "" && isHttpMethod(hf.Value) {
-					req.Method = hf.Value
+				if !isHttpMethod(value) {
+					implausible = true
+				} else if req != nil && req.Method == "" {
+					req.Method = value
 				}
 			case ":path":
-				if req.Path == "" && isHttpPath(hf.Value) {
-					req.Path = hf.Value
+				if !isHttpPath(value) {
+					implausible = true
+				} else if req != nil && req.Path == "" {
+					req.Path = value
 				}
 			case ":scheme":
-				if req.Scheme == "" && isHttpScheme(hf.Value) {
-					req.Scheme = hf.Value
+				if req != nil && req.Scheme == "" && isHttpScheme(value) {
+					req.Scheme = value
 				}
 			case ":authority":
-				if req.Authority == "" && hf.Value != "" {
-					req.Authority = hf.Value
+				if req != nil && req.Authority == "" && value != "" {
+					req.Authority = value
 				}
 			case "content-type":
-				if req.ContentType == "" && hf.Value != "" {
-					req.ContentType = hf.Value
+				if req != nil && req.ContentType == "" && value != "" {
+					req.ContentType = value
 				}
+			case ":status":
+				implausible = true
 			}
-		})
+		}
 
 	case MethodHttp2ServerFrames:
 		req := p.activeRequests[streamId]
@@ -331,10 +410,14 @@ func (p *Http2Parser) decodeHeaderBlock(
 				statuses[streamId] = 0
 			}
 		}
-		decoder.SetEmitFunc(func(hf hpack.HeaderField) {
-			switch hf.Name {
+		emit = func(name, value string) {
+			switch name {
 			case ":status":
-				s, _ := strconv.Atoi(hf.Value)
+				s, err := strconv.Atoi(value)
+				if err != nil || s < 100 || s > 999 {
+					implausible = true
+					return
+				}
 				if req != nil {
 					req.Status = Status(s)
 					if !req.hasResponseStatus {
@@ -344,13 +427,15 @@ func (p *Http2Parser) decodeHeaderBlock(
 				}
 				statuses[streamId] = Status(s)
 			case "grpc-status":
-				s, _ := strconv.Atoi(hf.Value)
+				s, _ := strconv.Atoi(value)
 				if req != nil {
 					req.GrpcStatus = Status(s)
 				}
 				grpcStatuses[streamId] = Status(s)
+			case ":method", ":path", ":scheme", ":authority":
+				implausible = true
 			}
-		})
+		}
 		// Check for END_STREAM flag on HEADERS (no body response)
 		if req != nil && endStream {
 			if !req.responseEndStream {
@@ -358,32 +443,47 @@ func (p *Http2Parser) decodeHeaderBlock(
 			}
 			req.responseEndStream = true
 		}
+	default:
+		return
 	}
 
-	// Decode the complete HPACK header block.
-	// The emit function (set above) fires per-header, so headers decoded before any
-	// error are already stored in the request struct (e.g., :method from static index 3,
-	// :status from static index 8). We preserve these partial results on error.
-	if _, err := decoder.Write(hpackData); err != nil {
-		// HPACK decode error - commonly happens during mid-stream join when the agent
-		// starts monitoring after HTTP/2 connection was established. The remote encoder's
-		// dynamic table has entries our decoder doesn't have.
-		klog.V(3).Infof("http2: HPACK decode error on stream %d: %v (partial headers preserved)", streamId, err)
-		if OnHPACKDecodeError != nil {
-			OnHPACKDecodeError()
+	// Fields are emitted as they decode, so on an error the ones before it
+	// (often :method or :status, from the static table) are kept.
+	unknown, err := decoder.decode(hpackData, emit)
+	if created {
+		// A block with no pseudo-headers on a stream the parser does not
+		// track is trailers of a stream it evicted or never saw, not a
+		// request. Anything else (including a block it could not fully
+		// decode) starts one.
+		if sawPseudo || unknown > 0 || err != nil {
+			if len(p.activeRequests) >= maxActiveRequests {
+				p.evictOldestRequest()
+			}
+			p.activeRequests[streamId] = req
+			p.stage("stream_created")
 		}
-		p.stage("hpack_error")
-
+	}
+	if err != nil || unknown > 0 || implausible {
 		// Mark the request as having partial headers so downstream can apply fallbacks
 		if req := p.activeRequests[streamId]; req != nil {
 			req.PartialHeaders = true
 		}
-
-		// Reset the decoder to prevent cascading failures. After a decode error, the
-		// decoder's internal buffer position and dynamic table are desynchronized.
-		// A fresh decoder starts with an empty dynamic table but static table (indices 1-61)
-		// always works. The dynamic table rebuilds from new literal-with-indexing headers.
+	}
+	switch {
+	case err != nil || implausible:
+		klog.V(3).Infof("http2: HPACK decode error on stream %d: %v, implausible=%v (partial headers preserved)", streamId, err, implausible)
+		if OnHPACKDecodeError != nil {
+			OnHPACKDecodeError()
+		}
+		p.stage("hpack_error")
+		// The block is not valid HPACK, or decoded to headers it cannot
+		// contain: either way the table no longer matches the encoder's.
 		p.resetDecoder(method)
+	case unknown > 0:
+		// References to entries inserted before the decoder joined, or before
+		// it was reset. Expected, and not an error: the decoder catches up as
+		// the encoder inserts new entries.
+		p.stage("hpack_partial")
 	}
 }
 
@@ -396,7 +496,7 @@ func (p *Http2Parser) decodeHeaderBlock(
 // the next call — see the save site at the end of this function — but when the
 // missing bytes all belong to that frame, its remainder at the start of the
 // next read is known exactly and is skipped, so framing survives the cut.
-// That is the common case: Go reads 4096 bytes and the kernel keeps 4095.
+// That is the common case for a read or write longer than MAX_PAYLOAD_SIZE.
 func (p *Http2Parser) Parse(method Method, payload []byte, kernelTime uint64, missing uint64) []Http2Request {
 	truncated := missing > 0
 	if method == MethodHttp2ClientFrames {
@@ -410,7 +510,7 @@ func (p *Http2Parser) Parse(method Method, payload []byte, kernelTime uint64, mi
 		return nil
 	}
 
-	var decoder *hpack.Decoder
+	var decoder *hpackDecoder
 	clear(p.statuses)
 	clear(p.grpcStatuses)
 	statuses := p.statuses
@@ -449,8 +549,10 @@ func (p *Http2Parser) Parse(method Method, payload []byte, kernelTime uint64, mi
 			*skip = 0
 		default:
 			// The frame ends inside this read's own missing tail: whatever
-			// follows it was never captured, so framing is lost.
+			// follows it was never captured, so framing is lost, and a header
+			// block among it took its insertions with it.
 			*skip = 0
+			p.resetDecoder(method)
 			return nil
 		}
 	}
@@ -460,6 +562,7 @@ func (p *Http2Parser) Parse(method Method, payload []byte, kernelTime uint64, mi
 		// HTTP/2 default max frame size is 16KB, so 64KB should be plenty for reassembly
 		if len(*partialFrame) > 64*1024 {
 			*partialFrame = nil
+			p.resetDecoder(method)
 		} else {
 			// Prepend saved partial data to new payload
 			payload = append(*partialFrame, payload...)
@@ -559,10 +662,16 @@ frameLoop:
 			framePayload := payload[offset : offset+h.Length]
 			offset += h.Length
 
+			// A header block still waiting for CONTINUATION frames lost them:
+			// a new block cannot start before it ends.
+			p.dropPendingHeaders(method, pendingHeaders)
+
 			// Extract HPACK data, stripping optional PADDED/PRIORITY fields
 			hpackFragment := extractHeaderBlockFragment(h.Flags, framePayload)
 			if hpackFragment == nil {
-				// Malformed HEADERS frame, skip
+				// Malformed HEADERS frame: its block, and its insertions, are
+				// lost.
+				p.resetDecoder(method)
 				continue
 			}
 
@@ -597,8 +706,10 @@ frameLoop:
 
 			// Validate: CONTINUATION must follow a HEADERS on the same stream
 			if *pendingHeaders == nil || (*pendingHeaders).streamId != h.StreamId {
-				// Protocol error or we missed the HEADERS frame -- discard
-				*pendingHeaders = nil
+				// We missed the HEADERS frame (or this is a protocol error):
+				// the block it starts is lost.
+				p.dropPendingHeaders(method, pendingHeaders)
+				p.resetDecoder(method)
 				continue
 			}
 
@@ -606,7 +717,7 @@ frameLoop:
 			pending := *pendingHeaders
 			if len(pending.fragments)+len(continuationPayload) > maxPendingHeaderBlockSize {
 				// Too large, discard the pending header block
-				*pendingHeaders = nil
+				p.dropPendingHeaders(method, pendingHeaders)
 				continue
 			}
 			pending.fragments = append(pending.fragments, continuationPayload...)
@@ -646,20 +757,33 @@ frameLoop:
 	// This is why large-header HTTPS/2 endpoints decode nothing while small
 	// internal h2c (frames well under 4KB) works: only the former truncates.
 	if truncated {
-		// If the missing tail lies entirely within the cut frame, the rest of
-		// that frame opens the next read: skip exactly that much there.
+		// The table survives only if the missing bytes are known to be the
+		// tail of one frame that is not part of a header block. Otherwise a
+		// header block may be among them: the cut frame itself, or a frame
+		// after it (one write often holds a response's DATA and then its
+		// trailers), or one whose header was never captured. Its insertions
+		// are missing from the table, which would decode later references to
+		// the wrong headers.
+		lostHeaders := true
 		if rest := len(payload) - offset; rest >= http2FrameHeaderLength {
 			length := uint64(binary.BigEndian.Uint32(payload[offset:]) >> 8)
 			captured := uint64(rest - http2FrameHeaderLength)
+			// If the missing tail lies entirely within the cut frame, the rest
+			// of that frame opens the next read: skip exactly that much there.
 			if length >= captured+missing {
 				*skip = length - captured - missing
+				t := http2.FrameType(payload[offset+3])
+				lostHeaders = t == http2.FrameHeaders || t == http2.FrameContinuation
 			}
+		}
+		if lostHeaders {
+			p.resetDecoder(method)
 		}
 		*partialFrame = nil
 		// A header block interrupted by truncation can never be completed by a
 		// CONTINUATION frame, and feeding its fragments to the decoder later
 		// would desync the dynamic table just as badly.
-		*pendingHeaders = nil
+		p.dropPendingHeaders(method, pendingHeaders)
 	} else if offset < len(payload) {
 		remaining := payload[offset:]
 		// Only save if it looks like start of a valid frame (has at least some bytes)
@@ -739,8 +863,8 @@ frameLoop:
 				}
 			}
 			// Clear stale pending headers
-			p.clientPendingHeaders = nil
-			p.serverPendingHeaders = nil
+			p.dropPendingHeaders(MethodHttp2ClientFrames, &p.clientPendingHeaders)
+			p.dropPendingHeaders(MethodHttp2ServerFrames, &p.serverPendingHeaders)
 		}
 		p.lastGcTime = kernelTime
 	}
