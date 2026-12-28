@@ -1,0 +1,94 @@
+"""Traffic for the kernel test: an HTTP and an HTTPS server, and their clients.
+
+traffic.py server        serve HTTP on 8080 and HTTPS on 8443
+traffic.py client        GET /http and GET /https once a second, on new connections
+traffic.py load SECONDS  GET /load from parallel HTTPS clients on persistent connections
+
+Python's ssl module uses the system's libssl, so the HTTPS requests go through
+the agent's OpenSSL probes.
+"""
+import http.client
+import http.server
+import os
+import ssl
+import sys
+import threading
+import time
+
+HOST = "127.0.0.1"
+LOAD_CLIENTS = 8  # more than the VM has CPUs, so that they preempt each other
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Length", "2")
+        self.end_headers()
+        self.wfile.write(b"ok")
+
+    def log_message(self, *args):
+        pass
+
+
+def server():
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain("/kerneltest/cert.pem", "/kerneltest/key.pem")
+    https = http.server.ThreadingHTTPServer((HOST, 8443), Handler)
+    # Shake hands on the first read, in the connection's own thread, and not in accept().
+    https.socket = ctx.wrap_socket(https.socket, server_side=True, do_handshake_on_connect=False)
+    threading.Thread(target=https.serve_forever, daemon=True).start()
+    http.server.ThreadingHTTPServer((HOST, 8080), Handler).serve_forever()
+
+
+def connect(tls):
+    if not tls:
+        return http.client.HTTPConnection(HOST, 8080, timeout=20)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    return http.client.HTTPSConnection(HOST, 8443, timeout=20, context=ctx)
+
+
+def get(conn, path):
+    conn.request("GET", path)
+    conn.getresponse().read()
+
+
+def client():
+    while True:
+        for tls in (False, True):
+            conn = connect(tls)
+            try:
+                get(conn, "/https" if tls else "/http")
+            except OSError as e:
+                print(e, flush=True)  # the server may not be up yet
+            finally:
+                conn.close()
+        time.sleep(1)
+
+
+def load(seconds):
+    for _ in range(LOAD_CLIENTS):
+        if os.fork() == 0:
+            conn = connect(True)
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                get(conn, "/load")
+            os._exit(0)
+    # A client killed by a kernel crash, or one that failed, makes this fail too.
+    statuses = [os.wait()[1] for _ in range(LOAD_CLIENTS)]
+    sys.exit(1 if any(statuses) else 0)
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1]
+    if mode == "server":
+        server()
+    elif mode == "client":
+        client()
+    elif mode == "load":
+        load(int(sys.argv[2]))
+    else:
+        sys.exit(__doc__)
