@@ -122,7 +122,7 @@ for i in $(seq 1 240); do
     [ $i -lt 5 ] || agent_running || fail "the agent exited"
     sleep 1
 done
-[ $started = 1 ] || fail "the agent did not start serving metrics in time"
+[ "$started" = 1 ] || fail "the agent did not start serving metrics in time"
 echo "KERNELTEST agent started: $(grep -o 'program_variant="[^"]*"' /tmp/metrics.txt)"
 
 tcp_captured() {
@@ -145,7 +145,7 @@ for i in $(seq 1 120); do
     fi
     sleep 1
 done
-if [ $captured = 0 ]; then
+if [ "$captured" = 0 ]; then
     echo "--- metrics reported for the test services ---"
     grep -E '^container_(net_tcp_(successful|listen)|http_requests)' /tmp/metrics.txt | grep kerneltest-
     grep '^node_agent_tls' /tmp/metrics.txt
@@ -169,6 +169,6 @@ agent_running || fail "the agent exited under parallel HTTPS traffic"
 systemctl -q is-active kerneltest-load.service && fail "the parallel HTTPS clients hung"
 systemctl -q is-failed kerneltest-load.service && fail "a client failed under parallel HTTPS traffic"
 # Without this the probes may not have run, and the checks above would prove nothing.
-[ "$load" != 0 ] || fail "parallel HTTPS requests were not reported"
+[ "${load:-0}" != 0 ] || fail "parallel HTTPS requests were not reported"
 echo "KERNELTEST parallel HTTPS traffic: $load requests captured, no kernel errors"
 finish PASS
