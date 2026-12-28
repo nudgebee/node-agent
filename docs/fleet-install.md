@@ -25,6 +25,10 @@ The agent reads its settings from environment variables. On a host they live in
 below write that file, so any setting works, and the key stays out of the process list
 and `sudo` logs. The variable names are listed in [`flags/flags.go`](../flags/flags.go).
 
+Settings passed to `install.sh` directly on an earlier install are kept in
+`/etc/systemd/system/nudgebee-node-agent.service.env`, which overrides this file. Delete it
+from such a host before you switch to one of the methods below.
+
 The ones a fleet usually sets:
 
 | Variable | What it does |
@@ -33,7 +37,7 @@ The ones a fleet usually sets:
 | `METRICS_PROTOCOL` | `prometheus` (remote write, the default) or `otlp` (OTLP/HTTP). |
 | `TRACES_ENDPOINT`, `LOGS_ENDPOINT` | OTLP/HTTP URLs. |
 | `API_KEY` | Sent to the endpoints. |
-| `TRACES_SAMPLING` | Fraction of traces kept, `0.0` to `1.0`. Default `1.0`. |
+| `TRACES_SAMPLING` | Fraction of traces kept, `0.0` to `1.0`. The installer's unit sets `0.1`. |
 | `CA_FILE` | CA bundle for endpoints signed by a private CA. |
 
 Set `METRICS_ENDPOINT`, `TRACES_ENDPOINT` and `LOGS_ENDPOINT` individually. `COLLECTOR_ENDPOINT`
@@ -62,8 +66,7 @@ Each protocol has its own buffer under `WAL_DIR` (`spool` and `spool-otlp`). Dat
 delivered when you switch stays on disk and is sent only if you switch back. Delete the old
 directory to reclaim the space.
 
-When a metrics endpoint is set, the agent serves its own `/metrics` on `127.0.0.1:10300`.
-This can't be changed with `LISTEN`.
+The agent serves its own `/metrics` on `127.0.0.1:10300`. Set `LISTEN` to change that.
 
 ## Ansible
 
@@ -127,12 +130,14 @@ VERSION=v0.1.9
 while read -r host <&3; do
   ssh "$host" "sudo sh -c 'umask 077; cat > /etc/default/nudgebee-node-agent' &&
     curl -fsSL https://raw.githubusercontent.com/nudgebee/node-agent/$VERSION/install.sh |
-    sudo sh -s -- -v $VERSION" < node-agent.env
+    sudo sh -s -- -v $VERSION &&
+    sudo systemctl restart nudgebee-node-agent" < node-agent.env
 done 3< hosts.txt
 ```
 
 The installer comes from the release tag, so the script and the binary always match. `sudo` must
-not ask for a password, because there's no terminal to type one into.
+not ask for a password, because there's no terminal to type one into. The restart applies a
+change to the settings file, which the installer doesn't check.
 
 For hosts you create from a template or autoscaling group, run the same steps from
 cloud-init `runcmd` or the instance user data, so every new host installs itself on first boot.
@@ -142,6 +147,7 @@ cloud-init `runcmd` or the instance user data, so every new host installs itself
 - **Pin a version** for a fleet. With `latest`, hosts installed on different days run
   different releases, and every host queries the GitHub API on its own, which can hit
   GitHub's rate limit when many share one public IP.
-- **Re-running restarts the agent** on every host, even when nothing changed, which leaves a
-  short gap in metrics. With the default `latest` it also upgrades.
+- **Re-running the installer** restarts the agent only when its binary, unit or stored settings
+  changed. With the default `latest` it also upgrades. The SSH loop above always restarts it,
+  which leaves a short gap in metrics.
 - **Troubleshooting a host:** `journalctl -u nudgebee-node-agent`.
