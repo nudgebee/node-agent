@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   codes (`ESC[31mERROR ESC[0m`) gets its severity from the uncoloured line, instead of
   being exported with none.
 - Built with Go 1.27.5 (was 1.26.10).
+- Cilium's conntrack and backend maps are read without importing Cilium's Go packages.
+  While Cilium migrates its backend map from v2 to v3, the v3 map is used; before, the
+  agent could stay on the v2 map, which Cilium no longer updates.
 
 ### Added
 
