@@ -94,7 +94,7 @@ UPROBE_NO_PREEMPT(openssl_SSL_read_exit) {
     ensure_connection_tracked(pid, fd);
     __u64 id = tid | IS_TLS_READ_ID;
     trace_enter_read(id, pid, fd, buf, ret_ptr, 0);
-    return trace_exit_read(ctx, id, pid, 1, (int)PT_REGS_RC(ctx));
+    return trace_exit_read(ctx, id, pid, 1, (int)PT_REGS_RC(ctx), 0);
 }
 
 // SSL_free(ssl): the pointer may be reused by the next SSL_new, which must not

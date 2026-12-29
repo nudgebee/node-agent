@@ -32,6 +32,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - The agent starts on Linux 7.1 and later. It could not read the type information (BTF)
   of these kernels, and exited.
+- Requests are reported for clients that read replies with `readv` or `recvmsg`, such as Envoy
+  and gRPC for Python, C++ and Ruby. These replies were skipped, so the clients had no requests,
+  latency or received bytes. Of a request written in several parts (`writev`, `sendmsg`), up
+  to 32 parts are read and counted as sent, instead of only the first.
 
 ### Added
 
