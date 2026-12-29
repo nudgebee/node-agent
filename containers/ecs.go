@@ -2,6 +2,7 @@ package containers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,14 @@ var (
 	ecsMetadataFailures   int
 )
 
+// ecsMetadataPending reports whether the container of the cgroup has to wait for the
+// next attempt to reach the metadata endpoint. Checked before the container is
+// inspected, as this happens on every event of a container without a name.
+func ecsMetadataPending(cgroupId string) bool {
+	return (strings.HasPrefix(cgroupId, "/ecs/") || strings.HasPrefix(cgroupId, "/ecstasks.slice/")) &&
+		ecsMetadataFailures < ecsMetadataMaxFailures && time.Now().Before(ecsMetadataRetryAfter)
+}
+
 // ecsEnrichMetadata sets the name of the ECS service the container's task belongs
 // to, which its labels don't have. An error means it is not known yet: the caller
 // must not name the container now, as its id would change later.
@@ -55,11 +64,11 @@ func ecsEnrichMetadata(md *ContainerMetadata) error {
 	if u, err := url.Parse(uri); err != nil || u.Scheme != "http" || u.Host != ecsMetadataHost {
 		return nil
 	}
-	if now := time.Now(); now.Before(ecsMetadataRetryAfter) {
+	if time.Now().Before(ecsMetadataRetryAfter) {
 		if ecsMetadataFailures >= ecsMetadataMaxFailures {
 			return nil
 		}
-		return fmt.Errorf("ECS task metadata endpoint is unavailable, next attempt in %s", ecsMetadataRetryAfter.Sub(now).Truncate(time.Second))
+		return errors.New("waiting to retry the ECS task metadata endpoint")
 	}
 	service, err := ecsServiceName(uri)
 	if err != nil {

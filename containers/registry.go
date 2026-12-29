@@ -651,6 +651,9 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 			}
 		}
 	}
+	if ecsMetadataPending(cg.Id) {
+		return nil
+	}
 	md, err := getContainerMetadata(cg)
 	if err != nil {
 		klog.Warningf("failed to get container metadata for pid %d -> %s: %s", pid, cg.Id, err)

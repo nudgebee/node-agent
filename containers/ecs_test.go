@@ -124,7 +124,11 @@ func TestECSMetadataUnavailable(t *testing.T) {
 				require.Error(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)))
 				require.Error(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)), "no request before the retry interval ends")
 				require.Len(t, *requested, i)
+				assert.True(t, ecsMetadataPending("/ecs/9d7549331be24a6284b12238167e58b7/b2754197"))
+				assert.True(t, ecsMetadataPending("/ecstasks.slice/ecstasks-9d7549331be24a6284b12238167e58b7.slice/docker-b2754197.scope"))
+				assert.False(t, ecsMetadataPending("/docker/b2754197"), "not an ECS container")
 				ecsMetadataRetryAfter = time.Now()
+				assert.False(t, ecsMetadataPending("/ecs/9d7549331be24a6284b12238167e58b7/b2754197"))
 			}
 			for range 2 {
 				md := ecsTestContainer(ecsTestURI)
@@ -132,6 +136,7 @@ func TestECSMetadataUnavailable(t *testing.T) {
 				assert.Equal(t, ContainerID("/ecs/shop/checkout-family/9d7549331be24a6284b12238167e58b7/app"), ecsTestId(md))
 			}
 			require.Len(t, *requested, ecsMetadataMaxFailures)
+			assert.False(t, ecsMetadataPending("/ecs/9d7549331be24a6284b12238167e58b7/b2754197"), "named without the endpoint by now")
 
 			answer = func() (int, string, error) { return 200, `{"ServiceName":"checkout"}`, nil }
 			ecsMetadataRetryAfter = time.Now()
