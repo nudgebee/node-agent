@@ -16,6 +16,7 @@ import (
 	"syscall"
 
 	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/btf"
 	"github.com/cilium/ebpf/link"
 	"github.com/cilium/ebpf/perf"
 	"github.com/cilium/ebpf/rlimit"
@@ -133,6 +134,17 @@ func NewSession(targetFinder TargetFinder, sessionOptions SessionOptions) (Sessi
 	}, nil
 }
 
+// kernelTypes returns the types of the kernel without those of its modules, which the
+// programs do not need. By default cilium/ebpf loads them all, and v0.22.0 fails to on
+// Linux 7.4: it takes the new /sys/kernel/btf/vmlinux.extra for a module.
+func kernelTypes() *btf.Spec {
+	types, err := btf.LoadKernelSpec()
+	if err != nil {
+		return nil // loading the programs then fails with the reason
+	}
+	return types
+}
+
 func (s *session) Start() error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -142,7 +154,7 @@ func (s *session) Start() error {
 		return err
 	}
 
-	opts := &ebpf.CollectionOptions{}
+	opts := &ebpf.CollectionOptions{Programs: ebpf.ProgramOptions{KernelTypes: kernelTypes()}}
 	spec, err := pyrobpf.LoadProfile()
 	if err != nil {
 		return fmt.Errorf("pyrobpf load %w", err)
