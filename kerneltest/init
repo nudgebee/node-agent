@@ -4,8 +4,9 @@
 # The script has two stages. As PID 1 it prepares the system and hands over to systemd, which
 # starts the agent, the test servers and their client as services. Then systemd runs the script
 # again as the kerneltest service: it checks that the agent comes up, that it reports the TCP
-# connections, HTTP and HTTPS requests between the test services, and that the kernel survives a
-# burst of parallel TLS traffic. Then it prints the verdict to the console and powers the VM off.
+# connections, HTTP and HTTPS requests between the test services, that the kernel survives a burst
+# of parallel TLS traffic, and that the agent profiles a Go and a Python process. Then it prints the
+# verdict to the console and powers the VM off.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 if [ $$ = 1 ]; then
@@ -35,7 +36,7 @@ if [ $$ = 1 ]; then
     unit kerneltest.target <<UNIT
 [Unit]
 DefaultDependencies=no
-Wants=kerneltest-server.service kerneltest-client.service nudgebee-node-agent.service kerneltest.service
+Wants=kerneltest-server.service kerneltest-client.service kerneltest-burn.service nudgebee-node-agent.service kerneltest.service
 UNIT
     unit kerneltest-server.service <<UNIT
 [Unit]
@@ -53,6 +54,14 @@ ExecStart=/usr/bin/python3 /kerneltest/traffic.py client
 StandardOutput=null
 StandardError=null
 UNIT
+    unit kerneltest-burn.service <<UNIT
+[Unit]
+DefaultDependencies=no
+[Service]
+ExecStart=/usr/bin/python3 /kerneltest/traffic.py burn
+StandardOutput=null
+StandardError=null
+UNIT
     unit kerneltest-load.service <<UNIT
 [Unit]
 DefaultDependencies=no
@@ -66,7 +75,7 @@ UNIT
 [Unit]
 DefaultDependencies=no
 [Service]
-ExecStart=/usr/bin/nudgebee-node-agent --listen=127.0.0.1:10300 --cgroupfs-root=/sys/fs/cgroup
+ExecStart=/usr/bin/nudgebee-node-agent --listen=127.0.0.1:10300 --cgroupfs-root=/sys/fs/cgroup --profiles-endpoint=http://127.0.0.1:8080/profiles
 StandardOutput=file:/kerneltest/agent.log
 StandardError=file:/kerneltest/agent.log
 UNIT
@@ -171,4 +180,25 @@ systemctl -q is-failed kerneltest-load.service && fail "a client failed under pa
 # Without this the probes may not have run, and the checks above would prove nothing.
 [ "${load:-0}" != 0 ] || fail "parallel HTTPS requests were not reported"
 echo "KERNELTEST parallel HTTPS traffic: $load requests captured, no kernel errors"
+
+# profiled SERVICE FUNCTION
+profiled() {
+    grep -aq "$2" "/kerneltest/profiles/$1.service" 2>/dev/null
+}
+
+# The agent itself is the Go process. The agent keeps running if it cannot load the profiler's
+# programs, so only an uploaded profile shows that they work. It takes about two minutes: profiles
+# are collected once a minute, and only of processes that are older than that.
+native=0 python=0
+for i in $(seq 1 300); do
+    agent_running || fail "the agent exited while profiling"
+    profiled nudgebee-node-agent 'runtime[.]' && native=1
+    profiled kerneltest-burn burn_cpu && python=1
+    [ "$native$python" = 11 ] && break
+    sleep 1
+done
+[ "$native" = 1 ] || fail "no CPU profile of the Go process was uploaded"
+[ "$python" = 1 ] || fail "no CPU profile of the Python process was uploaded"
+kernel_errors >/dev/null && fail "the kernel reported an error while profiling"
+echo "KERNELTEST CPU profiles of a Go and a Python process uploaded"
 finish PASS

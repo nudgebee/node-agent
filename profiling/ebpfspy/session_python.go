@@ -97,6 +97,7 @@ func (s *session) getPyPerf() *python.Perf {
 
 func (s *session) loadPyPerf() (*python.Perf, error) {
 	opts := &ebpf.CollectionOptions{
+		Programs: ebpf.ProgramOptions{KernelTypes: kernelTypes()},
 		MapReplacements: map[string]*ebpf.Map{
 			"stacks": s.bpf.Stacks,
 			"counts": s.bpf.ProfileMaps.Counts,
