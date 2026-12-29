@@ -946,16 +946,14 @@ func (c *Container) connectionFromSocketInfo(pid uint32, fd uint64, timestamp ui
 
 	// The socket holds the address the application connected to, before any
 	// NAT: a service's ClusterIP, not the pod behind it. The kernel records the
-	// translation per local address from conntrack, as the open event's
-	// actual destination does. It holds TCP connections only and is keyed by
-	// local address alone, so for any other socket it can only hold an
-	// earlier TCP connection's, from whatever socket last had the same local
-	// port: DNS queries were labelled with that connection's server. The
-	// socket's type decides, not the path the event took here, since a UDP
-	// socket reaches this through more than one.
+	// translation from conntrack, for TCP connections only, as the open
+	// event's actual destination does. For any other socket it can only hold
+	// that of a TCP connection between the same addresses, such as an earlier
+	// DNS query over TCP. The socket's type decides, not the path the event
+	// took here, since a UDP socket reaches this through more than one.
 	var actualDst netaddr.IPPort
 	if socketInfo.Type == ebpftracer.SockStream {
-		actualDst, _ = c.registry.actualDestination(src)
+		actualDst, _ = c.registry.actualDestination(src, dst)
 	}
 	// Same filters and labels as a connection seen opening: without them,
 	// traffic to ignored destinations was tracked through this path alone.
