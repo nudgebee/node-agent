@@ -1,6 +1,7 @@
 package ebpftracer
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -86,11 +87,22 @@ func (t *Tracer) init(ch chan<- Event) error {
 	if err != nil {
 		return fmt.Errorf("failed to list pids: %w", err)
 	}
+	return t.Scan(pids, ch)
+}
+
+// Scan sends the events of running processes: their start, open files, listening
+// sockets and outbound connections. An event may repeat one the kernel sent.
+func (t *Tracer) Scan(pids []uint32, ch chan<- Event) error {
 	for _, pid := range pids {
 		ch <- Event{Type: EventTypeProcessStart, Pid: pid}
 	}
-	hostNsId := t.hostNetNs.UniqueId()
-	hostConntrack, err := getConntrack(t.hostNetNs)
+	hostNetNs, err := proc.GetHostNetNs() // t.hostNetNs is closed once the tracer runs
+	if err != nil {
+		return err
+	}
+	defer hostNetNs.Close()
+	hostNsId := hostNetNs.UniqueId()
+	hostConntrack, err := getConntrack(hostNetNs)
 	if err != nil {
 		return err
 	}
@@ -164,21 +176,28 @@ func (t *Tracer) init(ch chan<- Event) error {
 		} else if listens[uint64(s.pid)<<32|uint64(s.SAddr.Port())] || s.DAddr.Port() > s.SAddr.Port() { // inbound
 			continue
 		}
+		connTimestamp := timestamp
+		if typ == EventTypeConnectionOpen {
+			id := ConnectionId{FD: s.fd, PID: s.pid}
+			conn := Connection{Timestamp: timestamp}
+			err := ebpfConnectionsMap.Update(id, conn, ebpf.UpdateNoExist)
+			if errors.Is(err, ebpf.ErrKeyExist) { // opened since the tracer was started
+				if err = ebpfConnectionsMap.Lookup(id, &conn); err == nil {
+					connTimestamp = conn.Timestamp
+				}
+			}
+			if err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+				klog.Warningln(err)
+			}
+		}
 		ch <- Event{
 			Type:          typ,
 			Pid:           s.pid,
-			Timestamp:     timestamp,
+			Timestamp:     connTimestamp,
 			Fd:            s.fd,
 			SrcAddr:       s.SAddr,
 			DstAddr:       s.DAddr,
 			ActualDstAddr: s.actualDest,
-		}
-		if typ == EventTypeConnectionOpen {
-			id := ConnectionId{FD: s.fd, PID: s.pid}
-			conn := Connection{Timestamp: timestamp}
-			if err := ebpfConnectionsMap.Update(id, conn, ebpf.UpdateNoExist); err != nil {
-				klog.Warningln(err)
-			}
 		}
 	}
 	return nil

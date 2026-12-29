@@ -2,6 +2,7 @@ package containers
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -92,6 +93,7 @@ type Registry struct {
 	containersByPid        map[uint32]*Container
 	containersByPidIgnored map[uint32]*time.Time
 	containerLock          sync.RWMutex // Protects container maps and registration
+	ecsPending             ecsPending
 	ip2fqdn                *common.FQDNCache
 
 	processInfoCh chan<- ProcessInfo
@@ -165,6 +167,7 @@ func NewRegistry(reg prometheus.Registerer, rawReg prometheus.Registerer, proces
 		containersByCgroupId:   map[string]*Container{},
 		containersByPid:        map[uint32]*Container{},
 		containersByPidIgnored: map[uint32]*time.Time{},
+		ecsPending:             ecsPending{},
 		ip2fqdn:                common.NewFQDNCache(),
 
 		processInfoCh: processInfoCh,
@@ -254,6 +257,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 		select {
 		case <-ebpfStatsTicker.C:
 			r.updateEbpfStatsAndActiveConns()
+			r.rescanECSPending()
 		case <-counterEvictTicker.C:
 			r.evictStaleCounterLabels()
 		case now := <-gcTicker.C:
@@ -361,6 +365,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 					c.onProcessExec(r.tracer, e.Pid)
 				}
 			case ebpftracer.EventTypeProcessExit:
+				r.ecsPending.remove(e.Pid)
 				r.containerLock.RLock()
 				c := r.containersByPid[e.Pid]
 				r.containerLock.RUnlock()
@@ -651,7 +656,14 @@ func (r *Registry) getOrCreateContainer(pid uint32) *Container {
 			}
 		}
 	}
+	if r.ecsPending.wait(cg.Id, pid) {
+		return nil
+	}
 	md, err := getContainerMetadata(cg)
+	if errors.Is(err, errECSServiceUnknown) {
+		r.ecsPending.add(cg.Id, pid)
+		return nil
+	}
 	if err != nil {
 		klog.Warningf("failed to get container metadata for pid %d -> %s: %s", pid, cg.Id, err)
 		return nil
@@ -931,6 +943,9 @@ func calcId(cg *cgroup.Cgroup, md *ContainerMetadata) ContainerID {
 		}
 		return ContainerID(fmt.Sprintf("/k8s/%s/%s/%s", namespace, pod, name))
 	}
+	if md.labels[ecsLabelTaskArn] != "" {
+		return ecsContainerId(md)
+	}
 	if taskNameParts := strings.SplitN(md.labels["com.docker.swarm.task.name"], ".", 3); len(taskNameParts) == 3 {
 		namespace := md.labels["com.docker.stack.namespace"]
 		service := md.labels["com.docker.swarm.service.name"]
@@ -980,6 +995,9 @@ func getContainerMetadata(cg *cgroup.Cgroup) (*ContainerMetadata, error) {
 	if dockerdClient != nil {
 		md, err := DockerdInspect(cg.ContainerId)
 		if err == nil {
+			if err = ecsEnrichMetadata(md); err != nil {
+				return nil, err
+			}
 			return md, nil
 		}
 		dockerdErr = err

@@ -52,6 +52,10 @@ func TestContainerIdToServiceName(t *testing.T) {
 		"/k8s-cronjob/default")
 
 	assert.Equal(t,
+		f("/ecs/shop/checkout_api/9d7549331be24a6284b12238167e58b7/app"),
+		"/ecs/shop/checkout_api")
+
+	assert.Equal(t,
 		f("/system.slice/k3s.service"),
 		"/system.slice/k3s.service")
 

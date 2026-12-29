@@ -68,6 +68,7 @@ type ContainerMetadata struct {
 	networks    map[string]ContainerNetwork
 	env         map[string]string
 	systemd     SystemdProperties
+	ecsService  string
 }
 
 type Delays struct {
@@ -215,6 +216,9 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		name := ""
 		if strings.HasPrefix(idStr, "/swarm/") && len(split) >= 4 {
 			// /swarm/namespace/service/slot: the slot number is not a name
+			name = split[3]
+		} else if strings.HasPrefix(idStr, "/ecs/") && len(split) >= 6 {
+			// /ecs/cluster/service/task/container
 			name = split[3]
 		} else if len(split) > 0 {
 			name = split[len(split)-1]
@@ -844,6 +848,10 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 		return
 	}
 
+	if !failed && c.connectionTracked(pid, fd, src, dst, timestamp) {
+		return // reported before, see ebpftracer.Tracer.Scan
+	}
+
 	if failed {
 		c.tcpMetrics.ObserveConnectionFailed(key.Destination(), dstWorkload)
 	} else {
@@ -872,6 +880,13 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 		c.dropStaleHTTP2Parser(k, timestamp)
 	}
 	c.lastConnectionAttempts[key.Destination()] = time.Now()
+}
+
+func (c *Container) connectionTracked(pid uint32, fd uint64, src, dst netaddr.IPPort, timestamp uint64) bool {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	conn := c.activeConnections[ConnectionKey{src: src, dst: dst}]
+	return conn != nil && conn.Pid == pid && conn.Fd == fd && conn.Timestamp == timestamp
 }
 
 // createConnectionFromSocketInfo creates an ActiveConnection from socket info extracted in eBPF
