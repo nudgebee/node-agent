@@ -68,6 +68,7 @@ type ContainerMetadata struct {
 	networks    map[string]ContainerNetwork
 	env         map[string]string
 	systemd     SystemdProperties
+	ecsService  string
 }
 
 type Delays struct {
@@ -215,6 +216,9 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		name := ""
 		if strings.HasPrefix(idStr, "/swarm/") && len(split) >= 4 {
 			// /swarm/namespace/service/slot: the slot number is not a name
+			name = split[3]
+		} else if strings.HasPrefix(idStr, "/ecs/") && len(split) >= 6 {
+			// /ecs/cluster/service/task/container
 			name = split[3]
 		} else if len(split) > 0 {
 			name = split[len(split)-1]

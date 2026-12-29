@@ -16,6 +16,8 @@ var (
 	daemonsetPodRegex   = regexp.MustCompile(`(/k8s/[a-z0-9-]+/[a-z0-9-]+)-[bcdfghjklmnpqrstvwxz2456789]{5}/.+`)
 	statefulsetPodRegex = regexp.MustCompile(`(/k8s/[a-z0-9-]+/[a-z0-9-]+)-\d+/.+`)
 	cronjobPodRegex     = regexp.MustCompile(`^/k8s-cronjob/([a-z0-9-]+/[a-z0-9-]+)/.+`)
+	// /ecs/<cluster>/<service>/<task-id>/<container>: every deployment has new task ids.
+	ecsContainerRegex = regexp.MustCompile(`^(/ecs/[^/]+/[^/]+)/[^/]+/[^/]+$`)
 )
 
 func ContainerIdToOtelServiceName(containerId string) string {
@@ -24,6 +26,9 @@ func ContainerIdToOtelServiceName(containerId string) string {
 	// /k8s/<ns>/<cronjob> below, so both get that name.
 	if g := cronjobPodRegex.FindStringSubmatch(containerId); len(g) == 2 {
 		return "/k8s/" + g[1]
+	}
+	if g := ecsContainerRegex.FindStringSubmatch(containerId); len(g) == 2 {
+		return g[1]
 	}
 	if !strings.HasPrefix(containerId, "/k8s/") {
 		return containerId
