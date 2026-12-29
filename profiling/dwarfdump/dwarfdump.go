@@ -166,14 +166,9 @@ func readMembers(
 		}
 		attrs := getAttrs(entry)
 		name, nok := attrs[dwarf.AttrName].(string)
-		value, vok := attrs[dwarf.AttrDataMemberLoc]
-		//fmt.Printf("    %s %d\n", name, value)
-		if nok && vok {
-
-			res = append(res, Field{
-				name,
-				uint64(value.(int64)),
-			})
+		offset, ook := attrs[dwarf.AttrDataMemberLoc].(int64)
+		if nok && ook {
+			res = append(res, Field{Name: name, Offset: uint64(offset)})
 		}
 	}
 }
