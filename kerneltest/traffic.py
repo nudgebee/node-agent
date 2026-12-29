@@ -21,6 +21,7 @@ import urllib.parse
 HOST = "127.0.0.1"
 LOAD_CLIENTS = 8  # more than the VM has CPUs, so that they preempt each other
 PROFILES_DIR = "/kerneltest/profiles"
+PROFILED = ("nudgebee-node-agent.service", "kerneltest-burn.service")  # the ones init checks
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -35,9 +36,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        # Not decoded any further: function names are plain strings in a pprof profile.
-        with open(os.path.join(PROFILES_DIR, os.path.basename(query["container.id"][0])), "ab") as f:
-            f.write(gzip.decompress(body))
+        for service in PROFILED:
+            if query["container.id"][0].endswith("/" + service):
+                # Not decoded any further: function names are plain strings in a pprof profile.
+                with open(os.path.join(PROFILES_DIR, service), "ab") as f:
+                    f.write(gzip.decompress(body))
         self.do_GET()
 
     def log_message(self, *args):
