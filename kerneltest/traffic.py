@@ -1,12 +1,14 @@
-"""Traffic for the kernel test: an HTTP and an HTTPS server, and their clients.
+"""Traffic for the kernel test: an HTTP and an HTTPS server, their clients, and a process to profile.
 
-traffic.py server        serve HTTP on 8080 and HTTPS on 8443
+traffic.py server        serve HTTP on 8080 and HTTPS on 8443, and store the profiles the agent uploads
 traffic.py client        GET /http and GET /https once a second, on new connections
 traffic.py load SECONDS  GET /load from parallel HTTPS clients on persistent connections
+traffic.py burn          use some CPU, in burn_cpu()
 
 Python's ssl module uses the system's libssl, so the HTTPS requests go through
 the agent's OpenSSL probes.
 """
+import gzip
 import http.client
 import http.server
 import os
@@ -14,9 +16,11 @@ import ssl
 import sys
 import threading
 import time
+import urllib.parse
 
 HOST = "127.0.0.1"
 LOAD_CLIENTS = 8  # more than the VM has CPUs, so that they preempt each other
+PROFILES_DIR = "/kerneltest/profiles"
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -28,11 +32,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"ok")
 
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        # Not decoded any further: function names are plain strings in a pprof profile.
+        with open(os.path.join(PROFILES_DIR, os.path.basename(query["container.id"][0])), "ab") as f:
+            f.write(gzip.decompress(body))
+        self.do_GET()
+
     def log_message(self, *args):
         pass
 
 
 def server():
+    os.makedirs(PROFILES_DIR, exist_ok=True)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain("/kerneltest/cert.pem", "/kerneltest/key.pem")
     https = http.server.ThreadingHTTPServer((HOST, 8443), Handler)
@@ -82,6 +95,17 @@ def load(seconds):
     sys.exit(1 if any(statuses) else 0)
 
 
+def burn_cpu():
+    for _ in range(20000):
+        pass
+
+
+def burn():
+    while True:
+        burn_cpu()
+        time.sleep(0.01)
+
+
 if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "server":
@@ -90,5 +114,7 @@ if __name__ == "__main__":
         client()
     elif mode == "load":
         load(int(sys.argv[2]))
+    elif mode == "burn":
+        burn()
     else:
         sys.exit(__doc__)

@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/cilium/ebpf"
@@ -54,6 +55,25 @@ type pids struct {
 	// contains all known pids, same as ebpf pids map but without unknowns
 	all map[uint32]procInfoLite
 }
+
+// drops counts what the profiler lost since the last collection round. A host that starts
+// many processes can lose thousands of events, and logging each of them would use up the
+// agent's log rate limit and hide other messages. Updated without the session's mutex.
+type drops struct {
+	kernel, info, exit, exec atomic.Uint64 // events about processes
+	pidsMapFull              atomic.Uint64 // processes that could not be added
+}
+
+func (d *drops) logAndReset() {
+	kernel, info, exit, exec := d.kernel.Swap(0), d.info.Swap(0), d.exit.Swap(0), d.exec.Swap(0)
+	if kernel+info+exit+exec > 0 {
+		klog.Warningf("profiler events dropped since the last round: %d in the kernel, %d process info, %d process exit, %d exec", kernel, info, exit, exec)
+	}
+	if n := d.pidsMapFull.Swap(0); n > 0 {
+		klog.Warningf("processes not added to the full pids map since the last round: %d", n)
+	}
+}
+
 type session struct {
 	targetFinder TargetFinder
 
@@ -74,7 +94,7 @@ type session struct {
 	// all the goroutines accessing fields should be guarded by mutex and check for started field
 	mutex sync.Mutex
 	// We have 3 goroutines
-	// 1 - reading perf events from ebpf. this one does not touch Session fields including mutex
+	// 1 - reading perf events from ebpf. this one does not touch Session fields including mutex, except drops
 	// 2 - processing pid info requests. this one Session fields to update pid info and python info, this should be done under mutex
 	// 3 - processing pid dead events
 	// Accessing wg should be done with no Session.mutex held to avoid deadlock, therefore wg access (Start, Stop) should be
@@ -90,6 +110,8 @@ type session struct {
 
 	pids            pids
 	pidExecRequests chan uint32
+
+	drops drops
 }
 
 func NewSession(targetFinder TargetFinder, sessionOptions SessionOptions) (Session, error) {
@@ -217,6 +239,7 @@ func (s *session) CollectProfiles(cb pprof.CollectProfilesCallback) error {
 
 	s.symCache.NextRound()
 	s.roundNumber++
+	s.drops.logAndReset()
 
 	err := s.collectRegularProfile(cb)
 	if err != nil {
@@ -398,7 +421,9 @@ func (s *session) setPidConfig(pid uint32, pi procInfoLite, collectUser bool, co
 		CollectKernel: uint8FromBool(collectKernel),
 	}
 
-	if err := s.bpf.Pids.Update(&pid, config, ebpf.UpdateAny); err != nil {
+	if err := s.bpf.Pids.Update(&pid, config, ebpf.UpdateAny); errors.Is(err, syscall.E2BIG) {
+		s.drops.pidsMapFull.Add(1)
+	} else if err != nil {
 		klog.Errorf("updating pids map for pid=%d: %v", pid, err)
 	}
 }
@@ -515,7 +540,7 @@ func (s *session) readEvents(events *perf.Reader,
 
 		if record.LostSamples != 0 {
 			// this should not happen, should implement a fallback at reset time
-			klog.Errorf("profiling events lost samples: %d", record.LostSamples)
+			s.drops.kernel.Add(record.LostSamples)
 		}
 
 		if record.RawSample != nil {
@@ -530,20 +555,20 @@ func (s *session) readEvents(events *perf.Reader,
 				select {
 				case pidConfigRequest <- e.Pid:
 				default:
-					klog.Errorf("pid info request queue full, dropping request for pid=%d", e.Pid)
+					s.drops.info.Add(1)
 					// this should not happen, should implement a fallback at reset time
 				}
 			} else if e.Op == uint32(pyrobpf.PidOpDead) {
 				select {
 				case deadPIDsEvents <- e.Pid:
 				default:
-					klog.Errorf("dead pid queue full, dropping event for pid=%d", e.Pid)
+					s.drops.exit.Add(1)
 				}
 			} else if e.Op == uint32(pyrobpf.PidOpRequestExecProcessInfo) {
 				select {
 				case pidExecRequest <- e.Pid:
 				default:
-					klog.Errorf("pid exec request queue full, dropping event for pid=%d", e.Pid)
+					s.drops.exec.Add(1)
 				}
 			} else {
 				klog.Errorf("unknown perf event record: op=%d pid=%d", e.Op, e.Pid)
