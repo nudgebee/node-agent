@@ -35,16 +35,16 @@ func GetProcInfo(s *bufio.Scanner) (ProcInfo, error) {
 			matches := rePython.FindAllStringSubmatch(m.Pathname, -1)
 			if matches != nil {
 				if res.Version.Major == 0 {
-					maj, err := strconv.Atoi(matches[0][2])
+					maj, err := strconv.ParseUint(matches[0][2], 10, 16)
 					if err != nil {
 						return res, fmt.Errorf("failed to parse python version %s", m.Pathname)
 					}
-					min, err := strconv.Atoi(matches[0][3])
+					min, err := strconv.ParseUint(matches[0][3], 10, 16)
 					if err != nil {
 						return res, fmt.Errorf("failed to parse python version %s", m.Pathname)
 					}
-					res.Version.Major = maj
-					res.Version.Minor = min
+					res.Version.Major = int(maj)
+					res.Version.Minor = int(min)
 				}
 				typ := matches[0][1]
 				if typ == "python" {

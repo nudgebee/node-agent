@@ -140,7 +140,7 @@ func getNsPid(pid int) int {
 		}
 		if fields[0] == "NSpid:" {
 			if len(fields) == 3 {
-				if nsPid, err := strconv.ParseUint(fields[2], 10, 32); err == nil {
+				if nsPid, err := strconv.ParseInt(fields[2], 10, 32); err == nil {
 					return int(nsPid)
 				}
 			}

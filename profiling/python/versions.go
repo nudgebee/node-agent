@@ -46,11 +46,11 @@ func GetPythonPatchVersion(r io.Reader, v Version) (Version, error) {
 	if err != nil {
 		return res, fmt.Errorf("rgrep python version %v %w", v, err)
 	}
-	patch, err := strconv.Atoi(string(m[1]))
+	patch, err := strconv.ParseUint(string(m[1]), 10, 16)
 	if err != nil {
 		return res, fmt.Errorf("error trying to grep python patch version %s, %w", string(m[0]), err)
 	}
-	res.Patch = patch
+	res.Patch = int(patch)
 	return res, nil
 }
 

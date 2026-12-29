@@ -23,7 +23,7 @@ func ReadCPURange(cpuRangeStr string) ([]uint, error) {
 	cpuRangeStr = strings.Trim(cpuRangeStr, "\n ")
 	for _, cpuRange := range strings.Split(cpuRangeStr, ",") {
 		rangeOp := strings.SplitN(cpuRange, "-", 2)
-		first, err := strconv.ParseUint(rangeOp[0], 10, 32)
+		first, err := strconv.ParseUint(rangeOp[0], 10, 16)
 		if err != nil {
 			return nil, err
 		}
@@ -31,7 +31,7 @@ func ReadCPURange(cpuRangeStr string) ([]uint, error) {
 			cpus = append(cpus, uint(first))
 			continue
 		}
-		last, err := strconv.ParseUint(rangeOp[1], 10, 32)
+		last, err := strconv.ParseUint(rangeOp[1], 10, 16)
 		if err != nil {
 			return nil, err
 		}

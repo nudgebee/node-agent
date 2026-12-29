@@ -56,11 +56,8 @@ func (s *session) startPythonProfiling(pid uint32, target *Target, pi procInfoLi
 		s.setPidConfig(pid, pi, false, false)
 		return alive
 	}
-	err = nil
-	proc := pyPerf.FindProc(pid)
-	if proc == nil {
-		proc, err = pyPerf.NewProc(pid, pyData, &s.options.SymbolOptions)
-		if err != nil {
+	if pyPerf.FindProc(pid) == nil {
+		if _, err = pyPerf.NewProc(pid, pyData, &s.options.SymbolOptions); err != nil {
 			klog.Errorf("pid=%d: pyperf process init failed: %v", pid, err)
 			pi.typ = pyrobpf.ProfilingTypeError
 			s.setPidConfig(pid, pi, false, false)
