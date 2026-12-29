@@ -42,3 +42,6 @@ ebpftracer/ebpf/*.o
 
 # Local build helper (upstream)
 /build.sh
+
+# Interpreter binaries for the profiler tests (make -C profiling testdata)
+/profiling/testdata/
