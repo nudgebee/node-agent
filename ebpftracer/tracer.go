@@ -215,20 +215,24 @@ func (t *Tracer) TLSCiphertextSkipped() (writes, reads uint64, ok bool) {
 }
 
 // ActualDestination returns the post-NAT destination of the TCP connection
-// whose local address is src, as the kernel recorded it from conntrack
+// from src to dst, as the kernel recorded it from conntrack
 // (actual_destinations in conntrack.c). It is what a connection's open event
 // carries as its actual destination; ok is false if no translation was seen.
-func (t *Tracer) ActualDestination(src netaddr.IPPort) (netaddr.IPPort, bool) {
+func (t *Tracer) ActualDestination(src, dst netaddr.IPPort) (netaddr.IPPort, bool) {
 	m := t.readyMap("actual_destinations")
 	if m == nil {
 		return netaddr.IPPort{}, false
 	}
 	// struct ipPort: a 16-byte address (IPv4-mapped for IPv4) and a port in
-	// host byte order.
-	var key, value [18]byte
-	ip := src.IP().As16()
-	copy(key[:16], ip[:])
-	binary.LittleEndian.PutUint16(key[16:], src.Port())
+	// host byte order. The key, struct ct_connection, is two of them.
+	const size = 18
+	var key [2 * size]byte
+	var value [size]byte
+	for i, addr := range []netaddr.IPPort{src, dst} {
+		ip := addr.IP().As16()
+		copy(key[i*size:], ip[:])
+		binary.LittleEndian.PutUint16(key[i*size+16:], addr.Port())
+	}
 	if err := m.Lookup(key, &value); err != nil {
 		return netaddr.IPPort{}, false
 	}

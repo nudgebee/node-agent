@@ -46,7 +46,7 @@ func newSocketTestContainer(t *testing.T, names map[string]string) *Container {
 	return &Container{
 		registry: &Registry{
 			ip2fqdn:           common.NewFQDNCache(),
-			actualDestination: func(netaddr.IPPort) (netaddr.IPPort, bool) { return netaddr.IPPort{}, false },
+			actualDestination: func(_, _ netaddr.IPPort) (netaddr.IPPort, bool) { return netaddr.IPPort{}, false },
 		},
 		ip_resolver:        stubResolver{names: names},
 		processes:          map[uint32]*Process{},
@@ -227,15 +227,14 @@ func TestEarlierSocketOnFdIsNotUsed(t *testing.T) {
 	}
 }
 
-// The kernel's address translations are recorded for TCP connections only,
-// keyed by local address. A UDP query whose local port an earlier TCP
-// connection had used found that connection's server there, and was labelled
-// with it: one more set of series for every server the container had reached.
+// The kernel's address translations are recorded for TCP connections only. A
+// UDP query must not take the one of a TCP connection between the same
+// addresses, such as an earlier query over TCP that another server answered.
 // Only a TCP socket takes a translation, whichever path builds its connection.
 func TestDNSQueryTakesNoTCPTranslation(t *testing.T) {
 	c := newL7TestContainer(t)
 	tcpServer := netaddr.MustParseIPPort("198.51.100.80:8080")
-	c.registry.actualDestination = func(netaddr.IPPort) (netaddr.IPPort, bool) { return tcpServer, true }
+	c.registry.actualDestination = func(_, _ netaddr.IPPort) (netaddr.IPPort, bool) { return tcpServer, true }
 	const resolver = "192.0.2.53:53"
 
 	// A query with no connection tracked on its fd.

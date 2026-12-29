@@ -230,11 +230,13 @@ int inet_sock_set_state(void *ctx)
     __builtin_memcpy(&e.saddr, &args.saddr_v6, sizeof(e.saddr));
     __builtin_memcpy(&e.daddr, &args.daddr_v6, sizeof(e.saddr));
 
-    struct ipPort src = {};
-    __builtin_memcpy(&src.ip, &args.saddr_v6, sizeof(args.saddr_v6));
-    src.port = args.sport;
+    struct ct_connection c = {};
+    __builtin_memcpy(&c.src.ip, &args.saddr_v6, sizeof(args.saddr_v6));
+    c.src.port = args.sport;
+    __builtin_memcpy(&c.dst.ip, &args.daddr_v6, sizeof(args.daddr_v6));
+    c.dst.port = args.dport;
 
-    struct ipPort *actualDst = bpf_map_lookup_elem(&actual_destinations, &src);
+    struct ipPort *actualDst = bpf_map_lookup_elem(&actual_destinations, &c);
     if (actualDst) {
         e.aport = actualDst->port;
         __builtin_memcpy(&e.aaddr, &actualDst->ip, sizeof(e.aaddr));

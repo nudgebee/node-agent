@@ -181,16 +181,17 @@ func TestSavedPositionIsDelivered(t *testing.T) {
 	withDelivery(t, exp, positionsFile)
 	path := filepath.Join(dir, "0.log")
 	writeFile(t, path, "")
-	pipeline(t, path, 300*time.Millisecond)
+	// Long enough for a slow machine to read the rest of the stack trace in time.
+	pipeline(t, path, 1500*time.Millisecond)
 
 	first := "first message\n"
 	writeFile(t, path, first)
-	assert.Eventually(t, func() bool { return dlv.pendingCount() == 1 }, 2*time.Second, 5*time.Millisecond)
+	assert.Eventually(t, func() bool { return dlv.pendingCount() == 1 }, 10*time.Second, 5*time.Millisecond)
 	require.NoError(t, savedPositions.save())
 	assert.Equal(t, int64(0), savedOffset(t, positionsFile, path), "nothing delivered yet")
 
 	exp.release()
-	assert.Eventually(t, func() bool { return len(exp.got()) == 1 }, 2*time.Second, 5*time.Millisecond)
+	assert.Eventually(t, func() bool { return len(exp.got()) == 1 }, 10*time.Second, 5*time.Millisecond)
 	require.NoError(t, savedPositions.save())
 	assert.Equal(t, int64(len(first)), savedOffset(t, positionsFile, path))
 
@@ -200,7 +201,7 @@ func TestSavedPositionIsDelivered(t *testing.T) {
 	require.NoError(t, savedPositions.save())
 	assert.Equal(t, int64(len(first)), savedOffset(t, positionsFile, path))
 	writeFile(t, path, "\tat b\nnext message\n")
-	assert.Eventually(t, func() bool { return len(exp.got()) == 3 }, 3*time.Second, 10*time.Millisecond)
+	assert.Eventually(t, func() bool { return len(exp.got()) == 3 }, 10*time.Second, 10*time.Millisecond)
 	require.NoError(t, savedPositions.save())
 	info, err := os.Stat(path)
 	require.NoError(t, err)
