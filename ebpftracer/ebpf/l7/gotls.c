@@ -307,6 +307,11 @@ int ensure_connection_tracked(__u32 pid, __u64 fd) {
         return 1;  // Connection already tracked
     }
 
+    struct socket_tuple tuple = {};
+    if (get_socket_tuple_from_fd((__u32)fd, &tuple) && track_inbound_connection(&cid, &tuple, 1)) {
+        return 1;
+    }
+
     // Connection not tracked - add it now for Go TLS traffic
     struct connection new_conn = {};
     new_conn.timestamp = bpf_ktime_get_ns();

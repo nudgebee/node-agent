@@ -4,9 +4,9 @@
 # The script has two stages. As PID 1 it prepares the system and hands over to systemd, which
 # starts the agent, the test servers and their client as services. Then systemd runs the script
 # again as the kerneltest service: it checks that the agent comes up, that it reports the TCP
-# connections, HTTP and HTTPS requests between the test services, that the kernel survives a burst
-# of parallel TLS traffic, and that the agent profiles a Go and a Python process. Then it prints the
-# verdict to the console and powers the VM off.
+# connections, HTTP and HTTPS requests between the test services, for the client and for the server,
+# that the kernel survives a burst of parallel TLS traffic, and that the agent profiles a Go and a
+# Python process. Then it prints the verdict to the console and powers the VM off.
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 
 if [ $$ = 1 ]; then
@@ -75,7 +75,7 @@ UNIT
 [Unit]
 DefaultDependencies=no
 [Service]
-ExecStart=/usr/bin/nudgebee-node-agent --listen=127.0.0.1:10300 --cgroupfs-root=/sys/fs/cgroup --profiles-endpoint=http://127.0.0.1:8080/profiles
+ExecStart=/usr/bin/nudgebee-node-agent --listen=127.0.0.1:10300 --cgroupfs-root=/sys/fs/cgroup --enable-inbound-requests --profiles-endpoint=http://127.0.0.1:8080/profiles
 StandardOutput=file:/kerneltest/agent.log
 StandardError=file:/kerneltest/agent.log
 UNIT
@@ -144,12 +144,18 @@ requests_captured() {
     grep -q "^container_http_requests_total{.*container_id=\"/system.slice/kerneltest-$1.service\".*path=\"$2\".*status=\"200\"" /tmp/metrics.txt
 }
 
+# inbound_requests prints how many requests the server has served, HTTP and HTTPS
+inbound_requests() {
+    grep '^container_http_inbound_requests_total{.*kerneltest-server.service.*status="200"' /tmp/metrics.txt | awk '{s += $NF} END {print s+0}'
+}
+
 captured=0
 for i in $(seq 1 120); do
     agent_running || fail "the agent exited"
     curl -s -m 5 -o /tmp/metrics.txt $metrics
     if tcp_captured && requests_captured client /http && requests_captured client /https &&
-        requests_captured client /readv && requests_captured client /recvmsg; then
+        requests_captured client /readv && requests_captured client /recvmsg &&
+        [ "$(inbound_requests)" != 0 ]; then
         captured=1
         break
     fi
@@ -162,16 +168,20 @@ if [ "$captured" = 0 ]; then
     tcp_captured || fail "TCP connections were not reported"
     requests_captured client /http || fail "HTTP requests were not reported"
     requests_captured client /https || fail "HTTPS requests were not reported"
-    fail "HTTP requests sent and received in several buffers were not reported"
+    requests_captured client /readv && requests_captured client /recvmsg ||
+        fail "HTTP requests sent and received in several buffers were not reported"
+    fail "inbound HTTP requests were not reported"
 fi
 echo "KERNELTEST TCP connections, HTTP and HTTPS requests captured"
 
+inbound_before=$(inbound_requests)
 systemctl start kerneltest-load.service || fail "the parallel HTTPS clients did not start"
-load=0
+load=0 inbound=0
 for i in $(seq 1 60); do
     # Scraped while the clients run: the agent drops a service's metrics after it stops.
     curl -s -m 5 -o /tmp/metrics.txt $metrics && requests_captured load /load &&
-        load=$(grep '^container_http_requests_total{.*kerneltest-load.service' /tmp/metrics.txt | awk '{s += $NF} END {print s}')
+        load=$(grep '^container_http_requests_total{.*kerneltest-load.service' /tmp/metrics.txt | awk '{s += $NF} END {print s}') &&
+        inbound=$(($(inbound_requests) - inbound_before))
     systemctl -q is-active kerneltest-load.service || break
     sleep 1
 done
@@ -181,7 +191,9 @@ systemctl -q is-active kerneltest-load.service && fail "the parallel HTTPS clien
 systemctl -q is-failed kerneltest-load.service && fail "a client failed under parallel HTTPS traffic"
 # Without this the probes may not have run, and the checks above would prove nothing.
 [ "${load:-0}" != 0 ] || fail "parallel HTTPS requests were not reported"
-echo "KERNELTEST parallel HTTPS traffic: $load requests captured, no kernel errors"
+# The server gets a few other requests a second, far fewer than from these clients.
+[ "$inbound" -ge $((load * 9 / 10)) ] || fail "$load parallel HTTPS requests were reported by the clients and only $inbound by the server"
+echo "KERNELTEST parallel HTTPS traffic: $load requests captured, $inbound inbound, no kernel errors"
 
 # profiled SERVICE FUNCTION
 profiled() {

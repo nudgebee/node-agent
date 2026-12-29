@@ -96,6 +96,9 @@
 // Include socket info extraction (must be before l7_event uses socket_tuple)
 #include "../socket_info.c"
 
+#define L7_EVENT_TLS     1 // payload came from a TLS library hook, i.e. it is plaintext
+#define L7_EVENT_INBOUND 2 // the process serves the request, see inbound.c
+
 struct l7_event {
     __u64 fd;
     __u64 connection_timestamp;
@@ -104,7 +107,7 @@ struct l7_event {
     __u64 duration;
     __u8 protocol;
     __u8 method;
-    __u8 is_tls;  // payload came from a TLS library hook, i.e. it is plaintext
+    __u8 flags;       // L7_EVENT_*
     __u8 lost_before; // connection.l7_lost when this event was sent
     __u32 statement_id;
     __u64 payload_size;
@@ -259,35 +262,21 @@ struct {
      __uint(max_entries, 1);
 } l7_event_heap SEC(".maps");
 
-// send_event copies an L7 event built by reserve_l7_event into the ring
+// output_l7_event copies an L7 event built by reserve_l7_event into the ring
 // buffer, sized to what it carries. Records used to be reserved at the full
 // struct size, two MAX_PAYLOAD_SIZE buffers whatever the payload, so a burst
 // of small events (HTTP/2 frames of a streaming response) filled the buffer
 // with mostly empty slots and later events were lost. Payload and response
 // stay at their fixed offsets, so userspace decodes either size the same way.
 static inline __attribute__((__always_inline__))
-void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn) {
+void output_l7_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn) {
     e->connection_timestamp = conn->timestamp;
     e->fd = cid.fd;
     e->pid = cid.pid;
     // Socket-level events on TLS-marked connections are dropped before they
     // get here, so on such a connection every event carries plaintext.
-    e->is_tls = conn->tls;
-
-    // Extract socket info directly from fd - no dependency on TCP events
-    // This fixes Go goroutine thread-switching issues where TCP connection
-    // tracking fails due to fd_by_pid_tgid lookup using different thread ID
-    struct socket_tuple tuple = {};
-    if (get_socket_tuple_from_fd((__u32)cid.fd, &tuple)) {
-        __builtin_memcpy(e->saddr, tuple.saddr, sizeof(e->saddr));
-        __builtin_memcpy(e->daddr, tuple.daddr, sizeof(e->daddr));
-        e->sport = tuple.sport;
-        e->dport = tuple.dport;
-        e->addr_family = tuple.family;
-        e->socket_info_valid = 1;
-        e->sock_type = tuple.sock_type;
-    } else {
-        e->socket_info_valid = 0;
+    if (conn->tls) {
+        e->flags |= L7_EVENT_TLS;
     }
 
     __u64 data = e->response_size ? e->response_size : e->payload_size;
@@ -325,6 +314,27 @@ void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct 
     } else if (e->lost_before) {
         conn->l7_lost = 0;
     }
+}
+
+// send_event sends the event of an outbound connection, with its addresses.
+static inline __attribute__((__always_inline__))
+void send_event(void *ctx, struct l7_event *e, struct connection_id cid, struct connection *conn) {
+    // Extract socket info directly from fd - no dependency on TCP events
+    // This fixes Go goroutine thread-switching issues where TCP connection
+    // tracking fails due to fd_by_pid_tgid lookup using different thread ID
+    struct socket_tuple tuple = {};
+    if (get_socket_tuple_from_fd((__u32)cid.fd, &tuple)) {
+        __builtin_memcpy(e->saddr, tuple.saddr, sizeof(e->saddr));
+        __builtin_memcpy(e->daddr, tuple.daddr, sizeof(e->daddr));
+        e->sport = tuple.sport;
+        e->dport = tuple.dport;
+        e->addr_family = tuple.family;
+        e->socket_info_valid = 1;
+        e->sock_type = tuple.sock_type;
+    } else {
+        e->socket_info_valid = 0;
+    }
+    output_l7_event(ctx, e, cid, conn);
 }
 
 // reserve_l7_event returns this CPU's scratch event, with its header reset.
@@ -380,6 +390,13 @@ __u64 read_iovec(char *iovec, __u64 iovlen, __u64 ret, char *buf, __u64 *total_s
         }
         offset += size;
     }
+    // The verifier knows different bounds of offset after each number of buffers, and
+    // goes through the rest of the program once for each of them. It knows nothing of a
+    // value read from a map, so they become one. The data does not reach the end of buf.
+    volatile __u64 *end = (volatile __u64 *)(buf + IOVEC_BUF_SIZE - sizeof(__u64));
+    *end = offset;
+    offset = *end;
+    TRUNCATE_COPY_SIZE(offset);
     return offset;
 }
 
@@ -502,6 +519,7 @@ void mark_tls(struct connection *conn) {
     }
     conn->tls = 1;
     conn->protocol = PROTOCOL_UNKNOWN;
+    conn->saved_bytes = 0;
 }
 
 #include "llm_capture.c"
@@ -513,6 +531,8 @@ int http2_detection_allowed(struct connection *conn) {
     }
     return (conn->bytes_sent + conn->bytes_received) < HTTP2_DETECTION_WINDOW_BYTES;
 }
+
+#include "inbound.c"
 
 static inline __attribute__((__always_inline__))
 int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, __u64 iovlen) {
@@ -533,26 +553,28 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     struct connection *conn = bpf_map_lookup_elem(&active_connections, &cid);
     struct connection conn_on_stack = {};
 
-    if (!conn) {
-        struct socket_tuple tuple = {};
+    struct socket_tuple tuple = {};
+    if (!conn && get_socket_tuple_from_fd((__u32)fd, &tuple)) {
         if (is_tls) {
             // For Go TLS, TCP tracking can fail. As a fallback, extract socket info directly.
-            if (get_socket_tuple_from_fd((__u32)fd, &tuple)) {
-                conn_on_stack.dport = tuple.dport;
-                conn = &conn_on_stack;
-                bpf_printk("l7_CONN_FALLBACK: pid=%u fd=%llu dport=%u", cid.pid, fd, conn->dport);
-            }
-        } else if (get_socket_tuple_from_fd((__u32)fd, &tuple) && tuple.dport == 53) {
+            conn_on_stack.dport = tuple.dport;
+            conn = &conn_on_stack;
+            bpf_printk("l7_CONN_FALLBACK: pid=%u fd=%llu dport=%u", cid.pid, fd, conn->dport);
+        } else if (tuple.dport == 53) {
             // UDP DNS: inet_sock_set_state only tracks TCP, so UDP sockets
             // are never in active_connections. Allow DNS through for ip2fqdn resolution.
             conn_on_stack.dport = 53;
             conn = &conn_on_stack;
-        } else if (get_socket_tuple_from_fd((__u32)fd, &tuple) && tuple.dport == 443) {
+        } else if (tuple.dport == 443) {
             // Port 443 fallback: TLS ClientHello detection requires reaching
             // the protocol-detection chain even when active_connections lookup
             // races with the connect (common for Go where connect and the
             // first write may run on different threads).
             conn_on_stack.dport = 443;
+            conn = &conn_on_stack;
+        } else if (is_inbound_dns(&tuple)) {
+            conn_on_stack.inbound = INBOUND;
+            conn_on_stack.protocol = PROTOCOL_DNS;
             conn = &conn_on_stack;
         }
     }
@@ -566,6 +588,8 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     }
 
     char* payload = buf;
+    // The size to report and to compare lengths with. size itself is what payload holds.
+    __u64 event_size = size;
     if (iovlen) {
         payload = bpf_map_lookup_elem(&iovec_buf_heap, &zero);
         if (!payload) {
@@ -573,17 +597,13 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         }
         total_size = 0;
         size = read_iovec(buf, iovlen, 0, payload, &total_size);
+        event_size = size < MAX_PAYLOAD_SIZE ? size : total_size;
     }
     if (!size) {
         return 0;
     }
-    // The size to report and to compare lengths with. size itself is what payload holds.
-    __u64 event_size = size;
-    if (iovlen && size == MAX_PAYLOAD_SIZE) {
-        event_size = total_size;
-    }
 
-    if (!is_tls && conn != &conn_on_stack && conn->bytes_sent == 0 && llm_capture_enabled()) {
+    if (!is_tls && conn != &conn_on_stack && !conn->inbound && conn->bytes_sent == 0 && llm_capture_enabled()) {
         llm_tag_by_destination(&cid, conn);
     }
     if (!is_tls) {
@@ -621,6 +641,10 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             count_ciphertext_skip(0);
             return 0;
         }
+    }
+
+    if (conn->inbound) {
+        return inbound_response(ctx, cid, conn, payload, size, event_size, total_size);
     }
 
     if (conn != &conn_on_stack && llm_capture(&cid, conn, 0, payload, size, total_size)) {
@@ -818,7 +842,10 @@ int trace_enter_read(__u64 id, __u32 pid, __u64 fd, char *buf, __u64 *ret, __u64
         // UDP DNS: inet_sock_set_state only tracks TCP, so UDP sockets
         // are never in active_connections. Allow DNS reads through.
         struct socket_tuple tuple = {};
-        if (!get_socket_tuple_from_fd((__u32)fd, &tuple) || tuple.dport != 53) {
+        if (!get_socket_tuple_from_fd((__u32)fd, &tuple)) {
+            return 0;
+        }
+        if (tuple.dport != 53 && !is_inbound_dns(&tuple) && !track_inbound_connection(&cid, &tuple, 0)) {
             return 0;
         }
     }
@@ -847,7 +874,11 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
         // UDP DNS: inet_sock_set_state only tracks TCP, so UDP sockets
         // are never in active_connections. Allow DNS responses through.
         struct socket_tuple tuple = {};
-        if (get_socket_tuple_from_fd((__u32)cid.fd, &tuple) && tuple.dport == 53) {
+        if (get_socket_tuple_from_fd((__u32)cid.fd, &tuple) && (tuple.dport == 53 || is_inbound_dns(&tuple))) {
+            if (tuple.dport != 53) {
+                conn_on_stack.inbound = INBOUND;
+                conn_on_stack.protocol = PROTOCOL_DNS;
+            }
             conn_on_stack.dport = 53;
             conn = &conn_on_stack;
         } else {
@@ -909,6 +940,10 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
             event_size = size;
         }
         ret = size;
+    }
+
+    if (conn->inbound) {
+        return inbound_request(ctx, cid, conn, payload, ret, event_size, total_size);
     }
 
     if (conn != &conn_on_stack && llm_capture(&cid, conn, 1, payload, ret, total_size)) {

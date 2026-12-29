@@ -70,6 +70,11 @@ struct {
     __uint(max_entries, MAX_CONNECTIONS);
 } connection_id_by_socket SEC(".maps");
 
+// connection.inbound: whether a process on this node serves the connection, and
+// not the one that opened it.
+#define INBOUND        1
+#define INBOUND_JOINED 2 // it was open before the agent started
+
 struct connection {
     __u64 bytes_sent;
     __u64 bytes_received;
@@ -83,8 +88,15 @@ struct connection {
     // l7_lost records L7 events of this connection that l7_events had no room
     // for since its last delivered one: bit 0 written frames, bit 1 read
     // frames. The next delivered event carries it (l7_event.lost_before) and
-    // clears it. Stored in what was tail padding; the struct stays 32 bytes.
+    // clears it.
     __u8 l7_lost;
+    __u8 inbound;
+    __u8 close_event; // userspace keeps a state for this inbound connection
+    // The start of a message that a server has read on its own, see inbound_request.
+    __u8 saved_bytes;
+    __u32 saved;
+    __u8 ciphertext; // a TLS handshake was read from this inbound connection
+    __u8 pad[3];
 };
 
 struct {
@@ -341,7 +353,9 @@ int sys_enter_close(void *ctx) {
     cid.fd = args.fd;
     bpf_map_delete_elem(&llm_conns, &cid);
     struct connection *conn = bpf_map_lookup_elem(&active_connections, &cid);
-    if (conn) {
+    if (conn && conn->inbound && !conn->close_event) {
+        bpf_map_delete_elem(&active_connections, &cid);
+    } else if (conn) {
         struct tcp_event e = {};
         e.type = EVENT_TYPE_CONNECTION_CLOSE;
         e.pid = cid.pid;

@@ -151,8 +151,9 @@ type Container struct {
 	connectionsByPidFd     map[PidFd]*ActiveConnection
 	googleHTTP2Parsers     map[PidFd]*l7.Http2Parser // Per-connection HTTP/2 parsers (keyed by pid:fd for correct HPACK state)
 
-	l7Stats    L7Stats
-	tcpMetrics *TCPMetrics
+	l7Stats      L7Stats
+	inboundStats *inboundStats
+	tcpMetrics   *TCPMetrics
 
 	// Connections identified as LLM API connections, whose byte stream the
 	// kernel copies in full (see llm_capture.go).
@@ -267,6 +268,7 @@ func NewContainer(id ContainerID, cg *cgroup.Cgroup, md *ContainerMetadata, pid 
 		activeConnections:      map[ConnectionKey]*ActiveConnection{},
 		connectionsByPidFd:     map[PidFd]*ActiveConnection{},
 		l7Stats:                NewL7Stats(promConstLabels),
+		inboundStats:           newInboundStats(promConstLabels),
 		tcpMetrics:             NewTCPMetrics(promConstLabels),
 
 		gpuStats: map[string]*GpuUsage{},
@@ -554,6 +556,7 @@ func (c *Container) Collect(ch chan<- prometheus.Metric) {
 
 	// --- L7 metrics: push-model, own lock ---
 	c.l7Stats.collect(ch)
+	c.collectInbound(ch)
 
 	if !*flags.DisablePinger {
 		for ip, rtt := range c.ping() {
@@ -1054,6 +1057,7 @@ func (c *Container) reclaimStaleConnections(now time.Time) {
 func (c *Container) onConnectionClose(e ebpftracer.Event) {
 	c.lock.Lock()
 	c.closeLLMCapture(e.Pid, e.Fd, e.Timestamp)
+	c.inboundStats.closeConnection(PidFd{Pid: e.Pid, Fd: e.Fd}, e.Timestamp)
 	conn := c.connectionsByPidFd[PidFd{Pid: e.Pid, Fd: e.Fd}]
 	if conn == nil {
 		c.lock.Unlock()
@@ -2300,6 +2304,9 @@ func (c *Container) gc(now time.Time) {
 	}
 
 	c.gcLLMCaptures(now)
+	c.inboundStats.gc(func(k PidFd, timestamp uint64) bool {
+		return c.registry.tracer.IsConnectionOpen(k.Pid, k.Fd, timestamp)
+	})
 
 	for dst, at := range c.lastConnectionAttempts {
 		_, active := establishedDst[dst]

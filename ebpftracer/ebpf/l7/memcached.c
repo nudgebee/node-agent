@@ -1,7 +1,7 @@
 // https://github.com/memcached/memcached/blob/master/doc/protocol.txt
 static __always_inline
 int is_memcached_query(char *buf, __u64 buf_size) {
-    if (buf_size < 9) {
+    if (buf_size < 7) { // get k\r\n
         return 0;
     }
     char b[7];
@@ -55,11 +55,13 @@ int is_memcached_response(char *buf, __u64 buf_size, __s32 *status) {
     }
     char r[3];
     bpf_read(buf, r);
-    char end[2];
-    TRUNCATE_PAYLOAD_SIZE(buf_size);
-    bpf_read(buf+buf_size-2, end);
-    if (end[0] != '\r' || end[1] != '\n') {
-        return 0;
+    if (buf_size < MAX_PAYLOAD_SIZE) { // the end of a longer one is past the bytes copied
+        char end[2];
+        TRUNCATE_PAYLOAD_SIZE(buf_size);
+        bpf_read(buf+buf_size-2, end);
+        if (end[0] != '\r' || end[1] != '\n') {
+            return 0;
+        }
     }
     if (r[0] == 'V' && r[1] == 'A' && r[2] == 'L') { //VALUE
         *status = STATUS_OK;
