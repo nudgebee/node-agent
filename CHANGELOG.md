@@ -43,6 +43,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - What a process started in a running container does (`docker exec`, `kubectl exec`) is reported
   for that container. It could be reported for the container runtime, which starts the process
   in its own cgroup.
+- `db.statement` of a MySQL query no longer starts with binary data. Clients of MySQL 8.0.23
+  and later, such as the `mysql` command, put the query's attributes before its text.
+- A scrape of more than 16 MiB is sent as several remote-write requests. As one, it could be
+  over the receiver's size limit (32 MiB in Prometheus and VictoriaMetrics), and its metrics
+  were lost.
+- A Node.js binary named like `node-20`, as on Amazon Linux, is recognised as Node.js.
 
 ### Added
 
