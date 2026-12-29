@@ -9,7 +9,6 @@ import (
 
 	sdk "github.com/agoda-com/opentelemetry-logs-go/sdk/logs"
 	"github.com/coreos/go-systemd/v22/sdjournal"
-	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/nudgebee/logparser"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -72,9 +71,9 @@ func TestEntryLevel(t *testing.T) {
 func TestNodeLogs(t *testing.T) {
 	exp := &recordExporter{}
 	withDelivery(t, exp, "")
-	prev := *flags.NodeName
-	*flags.NodeName = "node-a"
-	t.Cleanup(func() { *flags.NodeName = prev })
+	prevName, prevKubernetes := nodeName, onKubernetes
+	nodeName, onKubernetes = "node-a", true
+	t.Cleanup(func() { nodeName, onKubernetes = prevName, prevKubernetes })
 
 	r := newTestJournaldReader()
 	dispatchLine(r, journalFields("kernel", "", "3"), "INFO: task kworker/1:2:4242 blocked for more than 120 seconds.")
@@ -102,6 +101,35 @@ func TestNodeLogs(t *testing.T) {
 		require.Len(t, counters[source], 1)
 		assert.Equal(t, logparser.LevelError, counters[source][0].Level)
 		assert.Equal(t, 1, counters[source][0].Messages)
+	}
+}
+
+// A kernel message is never joined to the one before it, although the time in the first
+// one here makes the parser do that to the lines of a service.
+func TestKernelMessagesAreWhole(t *testing.T) {
+	exp := &recordExporter{}
+	withDelivery(t, exp, "")
+	r := newTestJournaldReader()
+	dispatchLine(r, journalFields("kernel", "", "6"), "rtc_cmos 00:00: setting system clock to 2026-12-29T06:00:00 UTC (1798524000)")
+	dispatchLine(r, journalFields("kernel", "", "3"), "Out of memory: Killed process 42 (java)")
+
+	require.Eventually(t, func() bool { return len(exp.got()) == 2 }, 10*time.Second, 20*time.Millisecond)
+	assert.Equal(t, "info", *exp.got()[0].SeverityText())
+	assert.Equal(t, "error", *exp.got()[1].SeverityText())
+	assert.Equal(t, "Out of memory: Killed process 42 (java)", bodyOf(exp.got()[1]))
+}
+
+// Like the logs of pods, node logs have the host name as k8s.node.name if no node name
+// is set. Outside Kubernetes they have none.
+func TestNodeLogsNodeName(t *testing.T) {
+	prevKubernetes := onKubernetes
+	t.Cleanup(func() { onKubernetes = prevKubernetes })
+	for kubernetes, want := range map[bool][]string{true: {"host-a"}, false: nil} {
+		exp := withMemExporter(t, "")
+		setNode("host-a", kubernetes)
+		nodeLogEmitter(kernelLogSource)(time.Now(), logparser.LevelError, "", "message", nil, "", 0)
+		require.Len(t, exp.records, 1)
+		assert.Equal(t, want, attrMap(exp.records[0].Resource().Attributes())["k8s.node.name"])
 	}
 }
 

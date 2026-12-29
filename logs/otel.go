@@ -29,8 +29,10 @@ import (
 var (
 	otelLogger otelLogs.Logger
 	retrying   *retryingExporter
-	// nodeName is set on every Kubernetes container's records as k8s.node.name.
-	nodeName string
+	// nodeName is set on every Kubernetes container's records as k8s.node.name, and
+	// on the node logs if onKubernetes.
+	nodeName     string
+	onKubernetes bool
 )
 
 // ownerRefresh is how often a container whose pod's owners are not all known looks
@@ -125,17 +127,23 @@ func PatternExtractionRateLimiter() *rate.Limiter {
 	return rate.NewLimiter(rate.Limit(limit), max(1, int(limit*10)))
 }
 
-func Init(machineId, hostname, version string) {
+// setNode sets the node name of exported records: the host name if none is configured.
+func setNode(hostname string, kubernetes bool) {
+	nodeName = *flags.NodeName
+	if nodeName == "" {
+		nodeName = hostname
+	}
+	onKubernetes = kubernetes
+}
+
+func Init(machineId, hostname, version string, kubernetes bool) {
 	endpointUrl := *flags.LogsEndpoint
 	if endpointUrl == nil {
 		klog.Infoln("no OpenTelemetry logs collector endpoint configured")
 		return
 	}
 	klog.Infoln("OpenTelemetry logs collector endpoint:", endpointUrl.String())
-	nodeName = *flags.NodeName
-	if nodeName == "" {
-		nodeName = hostname
-	}
+	setNode(hostname, kubernetes)
 	if file := *flags.LogsPositionsFile; file != "" {
 		p, err := loadPositions(file, *flags.LogsMaxPositionAge)
 		if err != nil {

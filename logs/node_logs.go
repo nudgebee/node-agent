@@ -62,10 +62,14 @@ func (n *nodeLogs) send(source string, e logparser.LogEntry) {
 	n.lock.Lock()
 	p := n.pipelines[source]
 	if p == nil {
+		opts := ParserOptions()
+		if source == kernelLogSource {
+			opts = append(opts, logparser.WithWholeMessages())
+		}
 		ch := make(chan logparser.LogEntry)
 		p = &nodeLogPipeline{
 			ch:     ch,
-			parser: logparser.NewParser(ch, nil, nodeLogEmitter(source), nodeLogMultilineTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, PatternExtractionRateLimiter(), logparser.SensitiveConfig{}, ParserOptions()...),
+			parser: logparser.NewParser(ch, nil, nodeLogEmitter(source), nodeLogMultilineTimeout, *flags.LogPatternsPerContainer, !*flags.DisableJsonLogParsing, PatternExtractionRateLimiter(), logparser.SensitiveConfig{}, opts...),
 		}
 		n.pipelines[source] = p
 	}
@@ -85,14 +89,14 @@ func (n *nodeLogs) counters() map[string][]logparser.LogCounter {
 
 // nodeLogEmitter exports the messages of a node log source, or returns nil if there
 // is nowhere to export them to. The records get the node's host.name and host.id
-// from the logger provider's resource.
+// from the logger provider's resource, and on a Kubernetes node its k8s.node.name.
 func nodeLogEmitter(source string) logparser.OnMsgCallbackF {
 	if otelLogger == nil {
 		return nil
 	}
 	attrs := []attribute.KeyValue{semconv.ServiceName(nodeServiceName)}
-	if name := *flags.NodeName; name != "" {
-		attrs = append(attrs, semconv.K8SNodeName(name))
+	if onKubernetes {
+		attrs = append(attrs, semconv.K8SNodeName(nodeName))
 	}
 	res := resource.NewSchemaless(attrs...)
 	return recordEmitter(func(time.Time) *resource.Resource { return res }, nil, logSourceKey.String(source))

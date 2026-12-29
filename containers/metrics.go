@@ -117,7 +117,7 @@ var metrics = struct {
 	Ip2Fqdn: prometheus.NewDesc("ip_to_fqdn", "Mapping IP addresses to FQDNs based on DNS requests initiated by containers", []string{"ip", "fqdn"}, nil),
 
 	// Like Ip2Fqdn, emitted by Registry.Collect.
-	NodeLogMessages: prometheus.NewDesc("node_log_messages_total", "Number of kernel, kubelet and container runtime messages grouped by the automatically extracted repeated pattern", []string{"source", "level", "pattern_hash", "sample"}, nil),
+	NodeLogMessages: prometheus.NewDesc("node_log_messages_total", "Number of kernel and kubelet messages, and of container runtime messages if the runtime is not monitored as a container, grouped by the automatically extracted repeated pattern", []string{"source", "level", "pattern_hash", "sample"}, nil),
 
 	PythonThreadLockWaitTime:   metric("container_python_thread_lock_wait_time_seconds", "Time spent waiting acquiring GIL in seconds"),
 	NodejsEventLoopBlockedTime: metric("container_nodejs_event_loop_blocked_time_seconds_total", "Total time the Node.js event loop spent blocked"),

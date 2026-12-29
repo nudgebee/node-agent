@@ -35,11 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Node logs: the messages of the kernel, the kubelet and the container runtime are read
-  from journald, unless the agent already tracks the unit as a container. They are
-  exported under the service name `/node`, with the source in `log.source`, and errors
-  are counted in `node_log_messages_total`. `--disable-node-logs` / `DISABLE_NODE_LOGS`
-  turns them off.
+- Node logs: the messages of the kernel and the kubelet are read from journald and
+  exported under the service name `/node`, with the source in `log.source`. Errors are
+  counted in `node_log_messages_total`. `--disable-node-logs` / `DISABLE_NODE_LOGS` turns
+  them off. The container runtime is normally monitored as a container, and its logs stay
+  under that name, such as `/system.slice/containerd.service`; they are node logs only if
+  it is not, for example because `IGNORE_CONTROL_PLANE` names it.
 - `container_resources_memory_working_set_bytes`: memory usage minus inactive
   page cache, computed the same way as the kubelet's
   `container_memory_working_set_bytes` (cgroup v1 and v2).

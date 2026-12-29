@@ -228,11 +228,11 @@ func main() {
 	systemUuid := systemUUID()
 
 	tracing.Init(machineId, hostname, version)
-	logs.Init(machineId, hostname, version)
+	_, standalone := resolver.(*common.VMIPResolver)
+	logs.Init(machineId, hostname, version, !standalone)
 
 	// Without Kubernetes there is usually no node_exporter: export the host's
 	// filesystem, load and swap metrics under its names.
-	_, standalone := resolver.(*common.VMIPResolver)
 	nodeCollector := node.NewCollector(hostname, kv, standalone)
 
 	registry := prometheus.NewRegistry()
