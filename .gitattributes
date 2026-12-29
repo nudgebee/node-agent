@@ -1,0 +1,5 @@
+# Collapsed in pull request diffs.
+/profiling/bpf/vmlinux/* linguist-generated
+/profiling/bpf/libbpf/* linguist-vendored linguist-generated
+/profiling/python/*_gen_*.go linguist-generated
+*_bpfel_*.go linguist-generated
