@@ -12,6 +12,11 @@ var (
 	nodejsCmd = regexp.MustCompile(`.*node(js)?\d*\.?\d*$`)
 )
 
+// IsPython reports whether cmd, a command line's first field, is a Python interpreter.
+func IsPython(cmd []byte) bool {
+	return pythonCmd.Match(cmd)
+}
+
 func guessApplicationTypeByCmdline(cmdline []byte) string {
 	parts := bytes.Split(cmdline, []byte{0})
 	if len(parts) == 0 || len(parts[0]) == 0 {

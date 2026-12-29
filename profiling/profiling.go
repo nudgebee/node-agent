@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,14 +17,10 @@ import (
 	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/coroot/coroot-node-agent/jvm"
 	"github.com/coroot/coroot-node-agent/proc"
-	"github.com/go-kit/log"
-	ebpfspy "github.com/grafana/pyroscope/ebpf"
-	"github.com/grafana/pyroscope/ebpf/cpp/demangle"
-	"github.com/grafana/pyroscope/ebpf/metrics"
-	"github.com/grafana/pyroscope/ebpf/pprof"
-	"github.com/grafana/pyroscope/ebpf/sd"
-	"github.com/grafana/pyroscope/ebpf/symtab"
-	"github.com/prometheus/client_golang/prometheus"
+	"github.com/coroot/coroot-node-agent/profiling/demangle"
+	"github.com/coroot/coroot-node-agent/profiling/ebpfspy"
+	"github.com/coroot/coroot-node-agent/profiling/pprof"
+	"github.com/coroot/coroot-node-agent/profiling/symtab"
 	"github.com/prometheus/prometheus/model/labels"
 	"k8s.io/klog/v2"
 )
@@ -60,7 +59,6 @@ func Init(hostId, hostName string) chan<- containers.ProcessInfo {
 		"host.id", hostId,
 	)
 
-	reg := prometheus.NewRegistry()
 	so := ebpfspy.SessionOptions{
 		CollectUser:               true,
 		CollectKernel:             false,
@@ -86,14 +84,10 @@ func Init(hostId, hostName string) chan<- containers.ProcessInfo {
 			PythonFullFilePath: true,
 			DemangleOptions:    demangle.DemangleFull,
 		},
-		Metrics: &metrics.Metrics{
-			Symtab: metrics.NewSymtabMetrics(reg),
-			Python: metrics.NewPythonMetrics(reg),
-		},
 		SampleRate: SampleRate,
 	}
 	var err error
-	session, err = ebpfspy.NewSession(log.NewNopLogger(), targetFinder, so)
+	session, err = ebpfspy.NewSession(targetFinder, so)
 	if err != nil {
 		klog.Errorln(err)
 		session = nil
@@ -117,7 +111,7 @@ func Start() {
 		return
 	}
 	targetFinder.now = time.Now().UnixNano()
-	session.UpdateTargets(sd.TargetsOptions{})
+	session.UpdateTargets()
 }
 
 func Stop() {
@@ -130,7 +124,7 @@ func collect() {
 	ticker := time.NewTicker(CollectInterval)
 	defer ticker.Stop()
 	for t := range ticker.C {
-		session.UpdateTargets(sd.TargetsOptions{})
+		session.UpdateTargets()
 		bs := pprof.NewProfileBuilders(pprof.BuildersOptions{SampleRate: SampleRate, PerPIDProfile: false})
 		if err := pprof.Collect(bs, session); err != nil {
 			klog.Errorln(err)
@@ -152,14 +146,8 @@ func collect() {
 func upload(b *pprof.ProfileBuilder) error {
 	u := *endpointUrl
 	q := u.Query()
-	b.Labels.Range(func(l labels.Label) {
-		switch l.Name {
-		case "service_name":
-			q.Set("service.name", l.Value)
-		case "__container_id__":
-			q.Set("container.id", l.Value)
-		}
-	})
+	q.Set("service.name", b.ServiceName)
+	q.Set("container.id", b.ContainerID)
 	constLabels.Range(func(l labels.Label) {
 		q.Set(l.Name, l.Value)
 	})
@@ -199,6 +187,7 @@ type TargetFinder struct {
 	processes map[uint32]*processInfo
 	lock      sync.Mutex
 	now       int64
+	rounds    int
 }
 
 func (tf *TargetFinder) start(processInfoCh <-chan containers.ProcessInfo) {
@@ -208,17 +197,15 @@ func (tf *TargetFinder) start(processInfoCh <-chan containers.ProcessInfo) {
 			cid := string(pi.ContainerId)
 			tf.processes[pi.Pid] = &processInfo{
 				startedAt: pi.StartedAt.UnixNano(),
-				target: sd.NewTargetForTesting(cid, 0, sd.DiscoveryTarget{
-					"service_name": common.ContainerIdToOtelServiceName(cid),
-				}),
-				flags: pi.Flags,
+				target:    &ebpfspy.Target{ServiceName: common.ContainerIdToOtelServiceName(cid), ContainerID: cid},
+				flags:     pi.Flags,
 			}
 			tf.lock.Unlock()
 		}
 	}()
 }
 
-func (tf *TargetFinder) FindTarget(pid uint32) *sd.Target {
+func (tf *TargetFinder) FindTarget(pid uint32) *ebpfspy.Target {
 	tf.lock.Lock()
 	defer tf.lock.Unlock()
 	pi := tf.processes[pid]
@@ -233,6 +220,7 @@ func (tf *TargetFinder) FindTarget(pid uint32) *sd.Target {
 		pi.initialized = true
 		if !pi.flags.EbpfProfilingDisabled {
 			cmdline := proc.GetCmdline(pid)
+			pi.target.Python = isPython(pid, cmdline)
 			if proc.IsJvm(cmdline) {
 				pi.jvmPerfmapDumpSupported = jvm.IsPerfmapDumpSupported(cmdline)
 				klog.Infof("JVM detected PID: %d, perfmap dump supported: %t", pid, pi.jvmPerfmapDumpSupported)
@@ -257,21 +245,53 @@ func (tf *TargetFinder) RemoveDeadPID(pid uint32) {
 	delete(tf.processes, pid)
 }
 
-func (tf *TargetFinder) DebugInfo() []map[string]string {
-	return nil
+// Reset makes pid be looked at again, because it runs another program now.
+func (tf *TargetFinder) Reset(pid uint32) {
+	tf.lock.Lock()
+	defer tf.lock.Unlock()
+	if pi := tf.processes[pid]; pi != nil {
+		tf.processes[pid] = &processInfo{
+			startedAt: pi.startedAt,
+			target:    &ebpfspy.Target{ServiceName: pi.target.ServiceName, ContainerID: pi.target.ContainerID},
+			flags:     pi.flags,
+		}
+	}
 }
 
-func (tf *TargetFinder) Update(_ sd.TargetsOptions) {
+func (tf *TargetFinder) Update() {
 	tf.now = time.Now().UnixNano()
+	tf.rounds++
+	if tf.rounds%10 != 0 {
+		return
+	}
+	// RemoveDeadPID is only called for processes that were profiled.
+	tf.lock.Lock()
+	defer tf.lock.Unlock()
+	for pid := range tf.processes {
+		if _, err := os.Stat(proc.Path(pid, "status")); err != nil {
+			delete(tf.processes, pid)
+		}
+	}
 }
 
 type processInfo struct {
 	startedAt int64
-	target    *sd.Target
+	target    *ebpfspy.Target
 
 	initialized bool
 	flags       proc.Flags
 
 	jvmPerfmapDumpSupported bool
 	lastPerfmapDump         int64
+}
+
+func isPython(pid uint32, cmdline []byte) bool {
+	if exe, err := os.Readlink(proc.Path(pid, "exe")); err == nil {
+		base := path.Base(exe)
+		if strings.HasPrefix(base, "python") || base == "uwsgi" {
+			return true
+		}
+	}
+	argv0, _, _ := bytes.Cut(cmdline, []byte{0})
+	return containers.IsPython(bytes.TrimSuffix(bytes.TrimSpace(argv0), []byte{':'}))
 }

@@ -6,7 +6,8 @@ expectations and [SECURITY.md](SECURITY.md) for vulnerability reports.
 
 ## Requirements
 
-- Linux ≥ 5.1, amd64 or arm64 (the agent only builds and runs on Linux)
+- Linux ≥ 5.8, or a distribution kernel that backports BPF ring buffers such as
+  RHEL 8, amd64 or arm64 (the agent only builds and runs on Linux)
 - Go ≥ 1.24
 - `libsystemd-dev` (for journald log reading)
 - `clang`, `llvm`, `make`, `pkg-config` (only required if you change eBPF code)
@@ -48,6 +49,10 @@ make build
 
 Commit the regenerated `ebpf.go` along with your `.c`/`.h` changes. The
 main Dockerfile only runs `go build` and will not rebuild eBPF for you.
+
+The verifier of one kernel can reject a program that another accepts. The
+`Kernels` workflow boots the agent on a range of supported kernels for each
+pull request; see [kerneltest/README.md](kerneltest/README.md) to run it locally.
 
 ## Module layout
 

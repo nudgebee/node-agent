@@ -1,0 +1,174 @@
+#!/bin/sh
+# Runs inside the test VM. The root filesystem is the test image (see Dockerfile).
+#
+# The script has two stages. As PID 1 it prepares the system and hands over to systemd, which
+# starts the agent, the test servers and their client as services. Then systemd runs the script
+# again as the kerneltest service: it checks that the agent comes up, that it reports the TCP
+# connections, HTTP and HTTPS requests between the test services, and that the kernel survives a
+# burst of parallel TLS traffic. Then it prints the verdict to the console and powers the VM off.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+if [ $$ = 1 ]; then
+    mount -t proc proc /proc
+    mount -t sysfs sys /sys
+    mount -t devtmpfs dev /dev 2>/dev/null
+    exec >/dev/console 2>&1
+    mount -t debugfs debugfs /sys/kernel/debug
+    mount -t tracefs tracefs /sys/kernel/tracing 2>/dev/null
+
+    # Distribution kernels ship conntrack as modules. On a real host they are loaded by the firewall
+    # or the container runtime, and the agent needs conntrack netlink to start.
+    if [ -d "/lib/modules/$(uname -r)" ]; then
+        for m in nf_conntrack_netlink nf_conntrack_ipv4 nf_conntrack_ipv6; do
+            modprobe $m 2>/dev/null
+        done
+    fi
+
+    ip link set lo up
+    echo "KERNELTEST kernel $(uname -r)"
+
+    # The agent only reports processes that belong to a container or to a systemd service.
+    # There is no container runtime in this VM, so everything runs as a systemd service.
+    unit() {
+        cat > /etc/systemd/system/$1
+    }
+    unit kerneltest.target <<UNIT
+[Unit]
+DefaultDependencies=no
+Wants=kerneltest-server.service kerneltest-client.service nudgebee-node-agent.service kerneltest.service
+UNIT
+    unit kerneltest-server.service <<UNIT
+[Unit]
+DefaultDependencies=no
+[Service]
+ExecStart=/usr/bin/python3 /kerneltest/traffic.py server
+StandardOutput=null
+StandardError=null
+UNIT
+    unit kerneltest-client.service <<UNIT
+[Unit]
+DefaultDependencies=no
+[Service]
+ExecStart=/usr/bin/python3 /kerneltest/traffic.py client
+StandardOutput=null
+StandardError=null
+UNIT
+    unit kerneltest-load.service <<UNIT
+[Unit]
+DefaultDependencies=no
+[Service]
+# Not oneshot: the agent ignores those.
+ExecStart=/usr/bin/python3 /kerneltest/traffic.py load 15
+StandardOutput=null
+StandardError=null
+UNIT
+    unit nudgebee-node-agent.service <<UNIT
+[Unit]
+DefaultDependencies=no
+[Service]
+ExecStart=/usr/bin/nudgebee-node-agent --listen=127.0.0.1:10300 --cgroupfs-root=/sys/fs/cgroup
+StandardOutput=file:/kerneltest/agent.log
+StandardError=file:/kerneltest/agent.log
+UNIT
+    unit kerneltest.service <<UNIT
+[Unit]
+DefaultDependencies=no
+[Service]
+Type=oneshot
+ExecStart=/init
+StandardOutput=tty
+StandardError=tty
+TTYPath=/dev/console
+UNIT
+    exec /usr/lib/systemd/systemd --unit=kerneltest.target --show-status=no --log-level=warning --log-target=console
+fi
+
+finish() {
+    echo "KERNELTEST $1"
+    sleep 1 # let the serial console drain, the verdict must not be lost
+    echo o > /proc/sysrq-trigger
+    sleep 60
+}
+
+kernel_errors() {
+    dmesg | grep -E 'Oops|BUG:|general protection fault'
+}
+
+fail() {
+    echo "--- agent log (verifier output omitted) ---"
+    grep -v -e '^    ' -e 'calculated container id' -e '"ignoring"' -e '"skipping system service"' /kerneltest/agent.log | tail -n 40
+    if kernel_errors >/dev/null; then
+        echo "--- kernel log ---"
+        dmesg | grep -E -m 1 -A 40 'Oops|BUG:|general protection fault'
+    fi
+    echo "KERNELTEST REASON: $1"
+    finish FAIL
+}
+
+agent_running() {
+    systemctl -q is-active nudgebee-node-agent.service
+}
+
+metrics=http://127.0.0.1:10300/metrics
+
+# The time limits below are for emulation, where loading the programs alone takes over a minute.
+# With KVM every step takes a few seconds.
+started=0
+for i in $(seq 1 240); do
+    if curl -s -m 5 -o /tmp/metrics.txt $metrics && grep -q '^node_agent_info' /tmp/metrics.txt; then
+        started=1
+        break
+    fi
+    [ $i -lt 5 ] || agent_running || fail "the agent exited"
+    sleep 1
+done
+[ "$started" = 1 ] || fail "the agent did not start serving metrics in time"
+echo "KERNELTEST agent started: $(grep -o 'program_variant="[^"]*"' /tmp/metrics.txt)"
+
+tcp_captured() {
+    grep -q '^container_net_tcp_successful_connects_total{.*container_id="/system.slice/kerneltest-client.service"' /tmp/metrics.txt &&
+        grep -q '^container_net_tcp_listen_info{.*container_id="/system.slice/kerneltest-server.service"' /tmp/metrics.txt
+}
+
+# requests_captured SERVICE PATH
+requests_captured() {
+    grep -q "^container_http_requests_total{.*container_id=\"/system.slice/kerneltest-$1.service\".*path=\"$2\".*status=\"200\"" /tmp/metrics.txt
+}
+
+captured=0
+for i in $(seq 1 120); do
+    agent_running || fail "the agent exited"
+    curl -s -m 5 -o /tmp/metrics.txt $metrics
+    if tcp_captured && requests_captured client /http && requests_captured client /https; then
+        captured=1
+        break
+    fi
+    sleep 1
+done
+if [ "$captured" = 0 ]; then
+    echo "--- metrics reported for the test services ---"
+    grep -E '^container_(net_tcp_(successful|listen)|http_requests)' /tmp/metrics.txt | grep kerneltest-
+    grep '^node_agent_tls' /tmp/metrics.txt
+    tcp_captured || fail "TCP connections were not reported"
+    requests_captured client /http || fail "HTTP requests were not reported"
+    fail "HTTPS requests were not reported"
+fi
+echo "KERNELTEST TCP connections, HTTP and HTTPS requests captured"
+
+systemctl start kerneltest-load.service || fail "the parallel HTTPS clients did not start"
+load=0
+for i in $(seq 1 60); do
+    # Scraped while the clients run: the agent drops a service's metrics after it stops.
+    curl -s -m 5 -o /tmp/metrics.txt $metrics && requests_captured load /load &&
+        load=$(grep '^container_http_requests_total{.*kerneltest-load.service' /tmp/metrics.txt | awk '{s += $NF} END {print s}')
+    systemctl -q is-active kerneltest-load.service || break
+    sleep 1
+done
+kernel_errors >/dev/null && fail "the kernel reported an error under parallel HTTPS traffic"
+agent_running || fail "the agent exited under parallel HTTPS traffic"
+systemctl -q is-active kerneltest-load.service && fail "the parallel HTTPS clients hung"
+systemctl -q is-failed kerneltest-load.service && fail "a client failed under parallel HTTPS traffic"
+# Without this the probes may not have run, and the checks above would prove nothing.
+[ "${load:-0}" != 0 ] || fail "parallel HTTPS requests were not reported"
+echo "KERNELTEST parallel HTTPS traffic: $load requests captured, no kernel errors"
+finish PASS
