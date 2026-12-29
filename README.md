@@ -34,6 +34,9 @@ The kernel must also be built with `CONFIG_BPF_EVENTS=y` (kprobe and tracepoint 
 - **Cloud instance metadata** — auto-detects AWS, GCP, Azure, Hetzner,
   IBM Cloud, and Oracle Cloud and tags metrics with account ID,
   instance type, region, AZ, lifecycle (spot/on-demand), and addresses.
+- **Amazon ECS on EC2** — tasks are monitored under the names of their
+  cluster and service. The service name needs ECS container agent 1.63.1 or
+  later; with older ones the task definition family is used instead.
 - **GPU monitoring** (NVIDIA via NVML), JVM metrics (via JMX/jattach),
   .NET and Node.js process detection.
 
