@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   While Cilium migrates its backend map from v2 to v3, the v3 map is used; before, the
   agent could stay on the v2 map, which Cilium no longer updates.
 
+### Fixed
+
+- The agent starts on Linux 7.1 and later. It could not read the type information (BTF)
+  of these kernels, and exited.
+
 ### Added
 
 - Node logs: the messages of the kernel, the kubelet and the container runtime are read

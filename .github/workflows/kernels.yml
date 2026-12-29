@@ -1,0 +1,94 @@
+name: Kernels
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernels-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build the test image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the agent image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          tags: nudgebee-node-agent:kerneltest
+          build-args: |
+            VERSION=kerneltest
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      # The buildx builder set up above cannot see the image it has just loaded.
+      - run: docker build --builder default --build-arg AGENT_IMAGE=nudgebee-node-agent:kerneltest -t kerneltest kerneltest
+      - run: docker save kerneltest | gzip -1 > /tmp/kerneltest.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: kerneltest
+          path: /tmp/kerneltest.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
+
+  test:
+    needs: build
+    name: Kernel ${{ matrix.kernel }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # A release candidate of the kernel may be broken itself, so it does not block anything.
+    continue-on-error: ${{ matrix.kernel == 'mainline' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest supported kernel is 5.8, or one that backports BPF ring buffers (el8).
+        # Distribution kernels (a version with a distribution suffix) are tags of ghcr.io/coroot/ci-kernels.
+        # Upstream kernels are tags of ghcr.io/cilium/ci-kernels, "stable" and "mainline" follow kernel.org.
+        # eBPF builds in use: "4.16" on el8, "5.6" on 5.10, "5.12" up to 6.9, "6.10" on the rest.
+        kernel:
+          - 4.18-el8
+          - 5.14-el9
+          - 5.15-ubuntu22.04
+          - 6.8-ubuntu24.04
+          - '5.10'
+          - '5.15'
+          - '6.1'
+          - '6.6'
+          - '6.12'
+          - '6.18'
+          - '7.0'
+          - stable
+          - mainline
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: kerneltest
+          path: /tmp
+      - run: docker load -i /tmp/kerneltest.tar.gz
+      # QEMU is not installed on the runner, so run.sh starts it in a container. The container
+      # runs as root and can use /dev/kvm without any changes to the runner.
+      - run: kerneltest/run.sh kerneltest ${{ matrix.kernel }}
+        env:
+          KERNELS_REPO: ${{ contains(matrix.kernel, '-') && 'ghcr.io/coroot/ci-kernels' || 'ghcr.io/cilium/ci-kernels' }}
+
+  # One check to require in the branch protection, whatever kernels the matrix has.
+  result:
+    needs: test
+    if: always()
+    name: Kernels
+    runs-on: ubuntu-24.04
+    steps:
+      - run: test "${{ needs.test.result }}" = success
