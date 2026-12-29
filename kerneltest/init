@@ -148,7 +148,8 @@ captured=0
 for i in $(seq 1 120); do
     agent_running || fail "the agent exited"
     curl -s -m 5 -o /tmp/metrics.txt $metrics
-    if tcp_captured && requests_captured client /http && requests_captured client /https; then
+    if tcp_captured && requests_captured client /http && requests_captured client /https &&
+        requests_captured client /readv && requests_captured client /recvmsg; then
         captured=1
         break
     fi
@@ -160,7 +161,8 @@ if [ "$captured" = 0 ]; then
     grep '^node_agent_tls' /tmp/metrics.txt
     tcp_captured || fail "TCP connections were not reported"
     requests_captured client /http || fail "HTTP requests were not reported"
-    fail "HTTPS requests were not reported"
+    requests_captured client /https || fail "HTTPS requests were not reported"
+    fail "HTTP requests sent and received in several buffers were not reported"
 fi
 echo "KERNELTEST TCP connections, HTTP and HTTPS requests captured"
 

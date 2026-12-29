@@ -1,7 +1,7 @@
 """Traffic for the kernel test: an HTTP and an HTTPS server, their clients, and a process to profile.
 
 traffic.py server        serve HTTP on 8080 and HTTPS on 8443, and store the profiles the agent uploads
-traffic.py client        GET /http and GET /https once a second, on new connections
+traffic.py client        GET /http, /https, /readv and /recvmsg once a second, on new connections
 traffic.py load SECONDS  GET /load from parallel HTTPS clients on persistent connections
 traffic.py burn          use some CPU, in burn_cpu()
 
@@ -12,6 +12,7 @@ import gzip
 import http.client
 import http.server
 import os
+import socket
 import ssl
 import sys
 import threading
@@ -72,16 +73,34 @@ def get(conn, path):
     conn.getresponse().read()
 
 
+def get_in_pieces(path):
+    """GET path, writing the request and reading the reply in several buffers per system call."""
+    with socket.create_connection((HOST, 8080)) as s:
+        request = [b"GET " + path.encode(), b" HTTP", b"/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"]
+        reply = [bytearray(9), bytearray(4096)]  # the status is in the second one
+        if path == "/readv":
+            os.writev(s.fileno(), request)
+            while os.readv(s.fileno(), reply):
+                pass
+        else:
+            s.sendmsg(request)
+            while s.recvmsg_into(reply)[0]:
+                pass
+
+
 def client():
     while True:
-        for tls in (False, True):
-            conn = connect(tls)
-            try:
-                get(conn, "/https" if tls else "/http")
-            except OSError as e:
-                print(e, flush=True)  # the server may not be up yet
-            finally:
-                conn.close()
+        try:
+            for tls in (False, True):
+                conn = connect(tls)
+                try:
+                    get(conn, "/https" if tls else "/http")
+                finally:
+                    conn.close()
+            get_in_pieces("/readv")
+            get_in_pieces("/recvmsg")
+        except OSError as e:
+            print(e, flush=True)  # the server may not be up yet
         time.sleep(1)
 
 
