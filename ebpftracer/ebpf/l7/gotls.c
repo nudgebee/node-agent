@@ -382,5 +382,5 @@ UPROBE_NO_PREEMPT(go_crypto_tls_read_exit) {
     __u64 goroutine_id = GOROUTINE(ctx);
     __u64 id = pid << 32 | goroutine_id | IS_TLS_READ_ID;
     long int ret = GO_PARAM1(ctx);
-    return trace_exit_read(ctx, id, pid, 1, ret);
+    return trace_exit_read(ctx, id, pid, 1, ret, 0);
 }

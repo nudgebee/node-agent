@@ -351,32 +351,36 @@ static inline __attribute__((__always_inline__))
 void discard_l7_event(struct l7_event *e) {
 }
 
+// read_iovec copies the start of the data of an iovec array into buf, which is
+// IOVEC_BUF_SIZE long: at most MAX_PAYLOAD_SIZE bytes, and at most ret if it is set,
+// as a read fills the buffers only up to its return value. It returns the number of
+// bytes copied, and adds the sizes of the buffers it went through to total_size.
 static inline __attribute__((__always_inline__))
 __u64 read_iovec(char *iovec, __u64 iovlen, __u64 ret, char *buf, __u64 *total_size) {
-    if (iovlen == 0) {
-        return 0;
-    }
-    
-    // Only process the first iovec entry to avoid verifier issues with offset arithmetic
     struct iovec iov = {};
-    if (bpf_probe_read(&iov, sizeof(iov), (void *)iovec)) {
-        return 0;
+    __u64 max = ret && ret < MAX_PAYLOAD_SIZE ? ret : MAX_PAYLOAD_SIZE;
+    __u64 offset = 0;
+    for (int i = 0; i < MAX_IOVEC_SIZE; i++) {
+        if (i >= iovlen) {
+            break;
+        }
+        if (bpf_probe_read(&iov, sizeof(iov), (void *)(iovec + i*sizeof(iov)))) {
+            break;
+        }
+        *total_size += iov.size;
+        if (iov.size == 0 || offset >= max) {
+            continue;
+        }
+        __u64 size = MIN(iov.size, max - offset);
+        TRUNCATE_COPY_SIZE(size);
+        // offset < max, so this changes nothing, but it tells the verifier
+        asm volatile ("%0 &= %1" : "+r"(offset) : "i"(MAX_PAYLOAD_SIZE-1));
+        if (bpf_probe_read(buf + offset, size, (void *)iov.buf)) {
+            break;
+        }
+        offset += size;
     }
-    
-    if (iov.size <= 0) {
-        return 0;
-    }
-    
-    *total_size = iov.size;
-    __u64 size = iov.size;
-    TRUNCATE_COPY_SIZE(size);
-    
-    // Direct copy without offset arithmetic on map values
-    if (bpf_probe_read(buf, size, (void *)iov.buf)) {
-        return 0;
-    }
-    
-    return size;
+    return offset;
 }
 
 // http2_detection_window bounds where the weak frame-shape heuristic may run.
@@ -573,6 +577,11 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     if (!size) {
         return 0;
     }
+    // The size to report and to compare lengths with. size itself is what payload holds.
+    __u64 event_size = size;
+    if (iovlen && size == MAX_PAYLOAD_SIZE) {
+        event_size = total_size;
+    }
 
     if (!is_tls && conn != &conn_on_stack && conn->bytes_sent == 0 && llm_capture_enabled()) {
         llm_tag_by_destination(&cid, conn);
@@ -631,7 +640,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     req->partial = 0;
     req->request_id = 0;
     req->ns = 0;
-    req->payload_size = size;
+    req->payload_size = event_size;
     struct l7_request_key k = {};
     k.pid = cid.pid;
     k.fd = cid.fd;
@@ -648,7 +657,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         e->protocol = PROTOCOL_HTTP2;
         e->method = METHOD_HTTP2_CLIENT_FRAMES;
         e->duration = bpf_ktime_get_ns();
-        e->payload_size = size;
+        e->payload_size = event_size;
         COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         if (is_tls) { bpf_printk("l7_H2_SENT: pid=%u fd=%llu size=%llu", cid.pid, fd, size); }
@@ -665,7 +674,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             e->protocol = PROTOCOL_TLS_CLIENTHELLO;
             e->method = 0;
             e->duration = bpf_ktime_get_ns();
-            e->payload_size = size;
+            e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
@@ -692,7 +701,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_CLIENT_FRAMES;
             e->duration = bpf_ktime_get_ns();
-            e->payload_size = size;
+            e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
@@ -706,7 +715,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             req->protocol = PROTOCOL_REDIS;
         } else if (is_memcached_query(payload, size)) {
             req->protocol = PROTOCOL_MEMCACHED;
-        } else if (is_mysql_query(payload, size, &req->request_type)) {
+        } else if (is_mysql_query(payload, event_size, &req->request_type)) {
             req->protocol = PROTOCOL_MYSQL;
         } else if (is_mongo_query(payload, size)) {
             req->protocol = PROTOCOL_MONGO;
@@ -736,7 +745,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_CLIENT_FRAMES;
             e->duration = bpf_ktime_get_ns();
-            e->payload_size = size;
+            e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
@@ -754,7 +763,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             req->protocol = PROTOCOL_RABBITMQ;
         } else if (is_zk_request(payload, total_size)) {
             req->protocol = PROTOCOL_ZOOKEEPER;
-        }  else if (is_kafka_request(payload, size, &req->request_id)) {
+        }  else if (is_kafka_request(payload, event_size, &req->request_id)) {
             req->protocol = PROTOCOL_KAFKA;
         } else if (is_dubbo2_request(payload, size)) {
             req->protocol = PROTOCOL_DUBBO2;
@@ -771,7 +780,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         if (!e) { return 0; }
         e->protocol = PROTOCOL_POSTGRES;
         e->method = METHOD_STATEMENT_CLOSE;
-        e->payload_size = size;
+        e->payload_size = event_size;
         COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         return 0;
@@ -781,7 +790,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         if (!e) { return 0; }
         e->protocol = PROTOCOL_MYSQL;
         e->method = METHOD_STATEMENT_CLOSE;
-        e->payload_size = size;
+        e->payload_size = event_size;
         COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
         send_event(ctx, e, cid, conn);
         return 0;
@@ -824,7 +833,7 @@ int trace_enter_read(__u64 id, __u32 pid, __u64 fd, char *buf, __u64 *ret, __u64
 }
 
 static inline __attribute__((__always_inline__))
-int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) {
+int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, int is_iovec) {
     struct read_args *args = bpf_map_lookup_elem(&active_reads, &id);
     if (!args) {
         return 0;
@@ -852,13 +861,17 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     k.is_tls = is_tls;
     k.stream_id = -1;
 
+    // Copied, as the entry may be reused for another read once it is deleted.
+    char *buf = args->buf;
+    __u64 *ret_ptr = args->ret;
+    __u64 iovlen = args->iovlen;
     bpf_map_delete_elem(&active_reads, &id);
 
     if (ret <= 0) {
         return 0;
     }
-    if (args->ret) {
-        if (bpf_probe_read(&ret, sizeof(ret), (void*)args->ret)) {
+    if (ret_ptr) {
+        if (bpf_probe_read(&ret, sizeof(ret), (void*)ret_ptr)) {
             return 0;
         };
         if (ret <= 0) {
@@ -866,12 +879,8 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
         }
     }
     __u64 total_size = ret;
-    int zero = 0;
-    char* payload = args->buf;
-    if (args->iovlen) {
-        // Skip iovec processing to avoid eBPF verifier issues
-        return 0;
-    }
+    // The size to report and to compare lengths with. ret becomes what payload holds.
+    __u64 event_size = ret;
 
     if (!is_tls) {
         __sync_fetch_and_add(&conn->bytes_received, total_size);
@@ -884,7 +893,25 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
         return 0;
     }
 
-    if (conn != &conn_on_stack && llm_capture(&cid, conn, 1, payload, total_size, total_size)) {
+    int zero = 0;
+    char *payload = buf;
+    if (is_iovec) {
+        payload = bpf_map_lookup_elem(&iovec_buf_heap, &zero);
+        if (!payload) {
+            return 0;
+        }
+        __u64 buffers_size = 0;
+        __u64 size = read_iovec(buf, iovlen, ret, payload, &buffers_size);
+        if (!size) {
+            return 0;
+        }
+        if (size < MAX_PAYLOAD_SIZE) {
+            event_size = size;
+        }
+        ret = size;
+    }
+
+    if (conn != &conn_on_stack && llm_capture(&cid, conn, 1, payload, ret, total_size)) {
         return 0;
     }
 
@@ -916,7 +943,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
         e->protocol = PROTOCOL_HTTP2;
         e->method = METHOD_HTTP2_SERVER_FRAMES;
         e->duration = bpf_ktime_get_ns();
-        e->payload_size = ret;
+        e->payload_size = event_size;
         COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
         send_event(ctx, e, cid, conn);
         return 0;
@@ -933,7 +960,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
             }
             e->protocol = PROTOCOL_DNS;
             e->duration = bpf_ktime_get_ns() - req->ns;
-            e->payload_size = ret;
+            e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
             send_event(ctx, e, cid, conn);
             bpf_map_delete_elem(&active_l7_requests, &k);
@@ -951,7 +978,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_SERVER_FRAMES;
             e->duration = bpf_ktime_get_ns();
-            e->payload_size = ret;
+            e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
             send_event(ctx, e, cid, conn);
             return 0;
@@ -967,7 +994,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
     if (e->protocol == PROTOCOL_HTTP) {
         response = is_http_response(payload, &e->status);
     } else if (e->protocol == PROTOCOL_POSTGRES) {
-        response = is_postgres_response(payload, ret, &e->status);
+        response = is_postgres_response(payload, event_size, &e->status);
         if (req->request_type == POSTGRES_FRAME_PARSE) {
             e->method = METHOD_STATEMENT_PREPARE;
         }
@@ -1017,7 +1044,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret) 
         return 0;
     }
     e->duration = bpf_ktime_get_ns() - req->ns;
-    e->response_size = ret;
+    e->response_size = event_size;
     COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->response, ret, payload);
     send_event(ctx, e, cid, conn);
     return 0;
@@ -1247,26 +1274,26 @@ SEC("tracepoint/syscalls/sys_exit_read")
 int sys_exit_read(struct trace_event_raw_sys_exit__stub* ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret);
+    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret, 0);
 }
 
 SEC("tracepoint/syscalls/sys_exit_readv")
 int sys_exit_readv(struct trace_event_raw_sys_exit__stub* ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret);
+    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret, 1);
 }
 
 SEC("tracepoint/syscalls/sys_exit_recvmsg")
 int sys_exit_recvmsg(struct trace_event_raw_sys_exit__stub* ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret);
+    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret, 1);
 }
 
 SEC("tracepoint/syscalls/sys_exit_recvfrom")
 int sys_exit_recvfrom(struct trace_event_raw_sys_exit__stub* ctx) {
     __u64 pid_tgid = bpf_get_current_pid_tgid();
     __u32 pid = pid_tgid >> 32;
-    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret);
+    return trace_exit_read(ctx, pid_tgid, pid, 0, ctx->ret, 0);
 }
