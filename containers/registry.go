@@ -19,6 +19,7 @@ import (
 	"github.com/coroot/coroot-node-agent/gpu"
 	"github.com/coroot/coroot-node-agent/logs"
 	"github.com/coroot/coroot-node-agent/proc"
+	"github.com/nudgebee/logparser"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/vishvananda/netns"
 	"inet.af/netaddr"
@@ -205,12 +206,23 @@ func NewRegistry(reg prometheus.Registerer, rawReg prometheus.Registerer, proces
 
 func (r *Registry) Describe(ch chan<- *prometheus.Desc) {
 	ch <- metrics.Ip2Fqdn
+	ch <- metrics.NodeLogMessages
 }
 
 func (r *Registry) Collect(ch chan<- prometheus.Metric) {
 	r.ip2fqdn.ForEach(func(ip netaddr.IP, domain *common.Domain) {
 		ch <- prometheus.MustNewConstMetric(metrics.Ip2Fqdn, prometheus.GaugeValue, 1, ip.String(), domain.FQDN)
 	})
+	if journaldReader == nil {
+		return
+	}
+	for source, counters := range journaldReader.NodeLogCounters() {
+		for _, c := range counters {
+			if c.Level == logparser.LevelCritical || c.Level == logparser.LevelError {
+				ch <- prometheus.MustNewConstMetric(metrics.NodeLogMessages, prometheus.CounterValue, float64(c.Messages), source, c.Level.String(), c.Hash, common.TruncateUtf8(c.Sample, *flags.MaxLabelLength))
+			}
+		}
+	}
 }
 
 // containerCollector is registered on the raw Prometheus registry and collects

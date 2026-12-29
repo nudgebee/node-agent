@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/coreos/go-systemd/v22/sdjournal"
+	"github.com/coroot/coroot-node-agent/flags"
 	"github.com/nudgebee/logparser"
 	"k8s.io/klog/v2"
 )
@@ -15,9 +16,15 @@ const (
 	journaldPollTimeout = 100 * time.Millisecond
 )
 
+type journaldSubscriber struct {
+	ch   chan<- logparser.LogEntry
+	done chan struct{} // closed once nothing receives from ch any more
+}
+
 type JournaldReader struct {
 	journal     *sdjournal.Journal
-	subscribers map[string]chan<- logparser.LogEntry
+	subscribers map[string]journaldSubscriber
+	node        *nodeLogs // nil if disabled
 	until       chan time.Time
 	lock        sync.Mutex
 }
@@ -25,7 +32,10 @@ type JournaldReader struct {
 func NewJournaldReader(journalPaths ...string) (*JournaldReader, error) {
 	r := &JournaldReader{
 		until:       make(chan time.Time),
-		subscribers: map[string]chan<- logparser.LogEntry{},
+		subscribers: map[string]journaldSubscriber{},
+	}
+	if !*flags.DisableLogParsing && !*flags.DisableNodeLogs {
+		r.node = newNodeLogs()
 	}
 	var err error
 	for _, journalPath := range journalPaths {
@@ -80,19 +90,44 @@ func (r *JournaldReader) follow() {
 		if msg == "" {
 			continue
 		}
-		le := logparser.LogEntry{
+		r.dispatch(e.Fields, logparser.LogEntry{
 			Timestamp: time.UnixMicro(int64(e.RealtimeTimestamp)),
 			Content:   msg,
-			Level:     logparser.LevelByPriority(e.Fields[sdjournal.SD_JOURNAL_FIELD_PRIORITY]),
-		}
-		r.lock.Lock()
-		ch, ok := r.subscribers[e.Fields[sdjournal.SD_JOURNAL_FIELD_SYSTEMD_UNIT]]
-		r.lock.Unlock()
-		if !ok {
-			continue
-		}
-		ch <- le
+			Level:     entryLevel(e.Fields),
+		})
 	}
+}
+
+// dispatch passes an entry on to the unit's subscriber, if it is tracked as a
+// container, and to the node logs otherwise, so that nothing is exported twice.
+func (r *JournaldReader) dispatch(fields map[string]string, le logparser.LogEntry) {
+	r.lock.Lock()
+	s, ok := r.subscribers[fields[sdjournal.SD_JOURNAL_FIELD_SYSTEMD_UNIT]]
+	r.lock.Unlock()
+	if ok {
+		select {
+		case s.ch <- le:
+		case <-s.done:
+		}
+		return
+	}
+	if r.node == nil {
+		return
+	}
+	if source := nodeLogSource(fields); source != "" {
+		r.node.send(source, le)
+	}
+}
+
+// entryLevel returns the level an entry was logged with. journald gives every line a
+// service writes to stdout or stderr priority 6 (info) unless the line itself says
+// otherwise, so for those it is unknown, and guessed from the line.
+func entryLevel(fields map[string]string) logparser.Level {
+	priority := fields[sdjournal.SD_JOURNAL_FIELD_PRIORITY]
+	if fields[sdjournal.SD_JOURNAL_FIELD_TRANSPORT] == "stdout" && priority == "6" {
+		return logparser.LevelUnknown
+	}
+	return logparser.LevelByPriority(priority)
 }
 
 func (r *JournaldReader) Subscribe(unit string, ch chan<- logparser.LogEntry) error {
@@ -101,18 +136,29 @@ func (r *JournaldReader) Subscribe(unit string, ch chan<- logparser.LogEntry) er
 	if _, ok := r.subscribers[unit]; ok {
 		return fmt.Errorf(`duplicate subscriber for unit %s`, unit)
 	}
-	r.subscribers[unit] = ch
+	r.subscribers[unit] = journaldSubscriber{ch: ch, done: make(chan struct{})}
 	return nil
 }
 
 func (r *JournaldReader) Unsubscribe(unit string) {
 	r.lock.Lock()
 	defer r.lock.Unlock()
-	if _, ok := r.subscribers[unit]; !ok {
+	s, ok := r.subscribers[unit]
+	if !ok {
 		klog.Warning("unknown subscriber for unit", unit)
 		return
 	}
+	close(s.done)
 	delete(r.subscribers, unit)
+}
+
+// NodeLogCounters returns how many messages each node log source has logged, by
+// level and pattern.
+func (r *JournaldReader) NodeLogCounters() map[string][]logparser.LogCounter {
+	if r.node == nil {
+		return nil
+	}
+	return r.node.counters()
 }
 
 func (r *JournaldReader) Close() {

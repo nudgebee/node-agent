@@ -26,6 +26,7 @@ The kernel must also be built with `CONFIG_BPF_EVENTS=y` (kprobe and tracepoint 
 - **Log pattern extraction** — clusters container logs into recurring
   patterns at the node, drastically reducing log volume for analysis.
   Reads from `/var/log/`, journald, dockerd, and containerd CRI logs.
+- **Node logs** — kernel, kubelet and container runtime messages from journald.
 - **Delay accounting** — per-container CPU and disk-wait metrics from
   the kernel's [delay accounting](https://www.kernel.org/doc/html/latest/accounting/delay-accounting.html)
   subsystem via Netlink.
