@@ -209,6 +209,8 @@ type RequestData struct {
 	// TLS reports that the payload came from a TLS library hook (Go
 	// crypto/tls, OpenSSL) and is therefore decrypted plaintext.
 	TLS bool
+	// IsInbound reports that the process served the request, and did not send it.
+	IsInbound bool
 	// KernelTime is the raw kernel timestamp (bpf_ktime_get_ns) that HTTP/2
 	// and ClientHello events carry in place of a duration. Duration cannot
 	// hold it: it is clamped to under an hour, which a kernel uptime exceeds.

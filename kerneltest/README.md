@@ -25,6 +25,7 @@ The test image is the agent image with systemd, Python and a few tools added, wh
    * the agent serves `/metrics`;
    * it reports the TCP connections between the two services (`container_net_tcp_successful_connects_total`, `container_net_tcp_listen_info`);
    * it reports their HTTP and HTTPS requests (`container_http_requests_total`). The HTTPS requests go through the OpenSSL uprobes. Some HTTP requests are sent and received in several buffers per system call (`writev` and `readv`, `sendmsg` and `recvmsg`);
+   * it reports the same requests for the server (`container_http_inbound_requests_total`);
    * after 15 seconds of parallel HTTPS traffic, the agent is still running and the kernel has not logged an error;
    * it uploads CPU profiles of a Go process (the agent itself) and of a Python process, with their function names. The two go through different eBPF programs.
 

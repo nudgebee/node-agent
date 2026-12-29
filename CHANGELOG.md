@@ -36,6 +36,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and gRPC for Python, C++ and Ruby. These replies were skipped, so the clients had no requests,
   latency or received bytes. Of a request written in several parts (`writev`, `sendmsg`), up
   to 32 parts are read and counted as sent, instead of only the first.
+- Redis and Memcached requests with a reply over 4 KB are reported, Memcached commands over
+  4 KB or shorter than 9 bytes, such as `get k`, and Postgres queries over 4 KB that the
+  client sends with `writev` or `sendmsg`.
+- All DNS queries to port 53 are reported. One in ten was taken for a Redis command, because of
+  the random ID it starts with, and was lost with its answer: a connection to the address it
+  asked for could be reported with the IP address instead of the name.
+- Requests that a process sent right before it exited are reported. They were dropped if the
+  exit was handled first.
+- What a process started in a running container does (`docker exec`, `kubectl exec`) is reported
+  for that container. It could be reported for the container runtime, which starts the process
+  in its own cgroup.
 - `db.statement` of a MySQL query no longer starts with binary data. Clients of MySQL 8.0.23
   and later, such as the `mysql` command, put the query's attributes before its text.
 - A scrape of more than 16 MiB is sent as several remote-write requests. As one, it could be
@@ -45,6 +56,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Requests that a container serves, in addition to those it sends: their number by status and
+  their latency, whatever the client is, so also for clients outside the cluster. The metrics are
+  `container_http_inbound_requests_total`, `container_http_inbound_requests_duration_seconds_total`
+  and the like for Postgres, MySQL, Redis, Memcached, MongoDB, Kafka, Cassandra, ClickHouse,
+  ZooKeeper, FoundationDB, Dubbo and DNS. HTTP/2 and gRPC are counted as HTTP.
+  `--enable-inbound-requests` / `ENABLE_INBOUND_REQUESTS` turns them on.
 - Node logs: the messages of the kernel and the kubelet are read from journald and
   exported under the service name `/node`, with the source in `log.source`. Errors are
   counted in `node_log_messages_total`. `--disable-node-logs` / `DISABLE_NODE_LOGS` turns

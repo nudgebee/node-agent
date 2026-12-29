@@ -38,7 +38,7 @@ const (
 	l7EventHeaderSize = 96 // 56 bytes base + 40 bytes socket tuple fields
 	tcpEventSize      = 104
 	fileEventSize     = 32
-	procEventSize     = 12
+	procEventSize     = 16
 )
 
 type EventType uint32
@@ -72,6 +72,7 @@ type Event struct {
 	Type          EventType
 	Reason        EventReason
 	Pid           uint32
+	ParentPid     uint32 // EventTypeProcessStart only
 	SrcAddr       netaddr.IPPort
 	DstAddr       netaddr.IPPort
 	ActualDstAddr netaddr.IPPort
@@ -113,6 +114,7 @@ const (
 type Tracer struct {
 	disableL7Tracing bool
 	enableLLMCapture bool
+	inboundRequests  bool
 	hostNetNs        netns.NsHandle
 	selfNetNs        netns.NsHandle
 
@@ -139,7 +141,7 @@ type Tracer struct {
 	ready atomic.Bool
 }
 
-func NewTracer(hostNetNs, selfNetNs netns.NsHandle, disableL7Tracing, enableLLMCapture bool) *Tracer {
+func NewTracer(hostNetNs, selfNetNs netns.NsHandle, disableL7Tracing, enableLLMCapture, inboundRequests bool) *Tracer {
 	if disableL7Tracing {
 		klog.Infoln("L7 tracing is disabled")
 	}
@@ -148,9 +150,14 @@ func NewTracer(hostNetNs, selfNetNs netns.NsHandle, disableL7Tracing, enableLLMC
 	if enableLLMCapture {
 		klog.Infoln("LLM capture is enabled")
 	}
+	inboundRequests = inboundRequests && !disableL7Tracing
+	if inboundRequests {
+		klog.Infoln("reporting inbound requests is enabled")
+	}
 	return &Tracer{
 		disableL7Tracing: disableL7Tracing,
 		enableLLMCapture: enableLLMCapture,
+		inboundRequests:  inboundRequests,
 		hostNetNs:        hostNetNs,
 		selfNetNs:        selfNetNs,
 
@@ -473,6 +480,37 @@ func (t *Tracer) ActiveConnectionsIterator() *ebpf.MapIterator {
 	return t.collection.Maps["active_connections"].Iterate()
 }
 
+// DeleteConnections removes connections whose process has exited.
+func (t *Tracer) DeleteConnections(ids []ConnectionId) {
+	for _, id := range ids {
+		if err := t.collection.Maps["active_connections"].Delete(id); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+			klog.Warningln("failed to delete a connection:", err)
+		}
+	}
+}
+
+// IsConnectionOpen reports whether the connection that had this fd at timestamp is
+// still open.
+func (t *Tracer) IsConnectionOpen(pid uint32, fd, timestamp uint64) bool {
+	m := t.readyMap("active_connections")
+	if m == nil {
+		return false
+	}
+	var conn Connection
+	return m.Lookup(ConnectionId{PID: pid, FD: fd}, &conn) == nil && conn.Timestamp == timestamp
+}
+
+// AddListenPort tells the kernel side that a process on this node listens on port,
+// so that it takes the connections to it for inbound ones.
+func (t *Tracer) AddListenPort(port uint16) {
+	if !t.inboundRequests {
+		return
+	}
+	if err := t.collection.Maps["listen_ports"].Update(port, uint8(1), ebpf.UpdateAny); err != nil {
+		klog.Warningln("failed to add a listening port:", err)
+	}
+}
+
 func (t *Tracer) NodejsStatsIterator() *ebpf.MapIterator {
 	return t.collection.Maps["nodejs_stats"].Iterate()
 }
@@ -500,8 +538,20 @@ type Connection struct {
 	BytesReceived uint64
 	Timestamp     uint64
 	Protocol      uint8
-	_             [7]byte // Explicit padding
+	TLS           uint8
+	Dport         uint16
+	L7Lost        uint8
+	Inbound       uint8 // connectionInbound*
+	CloseEvent    uint8
+	SavedBytes    uint8
+	Saved         uint32
+	Ciphertext    uint8
+	_             [3]byte
 }
+
+// connectionInboundJoined marks an inbound connection that was open before the
+// agent started (INBOUND_JOINED in state.c).
+const connectionInboundJoined = 2
 
 type perfMap struct {
 	name                  string
@@ -595,6 +645,9 @@ func (t *Tracer) ebpf(ch chan<- Event) error {
 			return fmt.Errorf("kernel does not support BPF %s programs (CONFIG_BPF_EVENTS is not set?): %w", pt, ebpf.ErrNotSupported)
 		}
 	}
+	if !t.inboundRequests {
+		collectionSpec.Maps["inbound_requests"].MaxEntries = 128
+	}
 	c, err := ebpf.NewCollectionWithOptions(collectionSpec, ebpf.CollectionOptions{
 		//Programs: ebpf.ProgramOptions{LogLevel: 2, LogSize: 20 * 1024 * 1024},
 	})
@@ -687,6 +740,9 @@ func (t *Tracer) ebpf(ch chan<- Event) error {
 				continue
 			}
 		}
+		if !t.inboundRequests && strings.HasPrefix(programSpec.Name, "sys_exit_accept") {
+			continue
+		}
 		var l link.Link
 		switch programSpec.Type {
 		case ebpf.TracePoint:
@@ -775,6 +831,7 @@ type procEvent struct {
 	Type   EventType
 	Pid    uint32
 	Reason uint32
+	Parent uint32
 }
 
 type tcpEvent struct {
@@ -800,6 +857,12 @@ type fileEvent struct {
 	Mnt  uint64
 	Log  uint64
 }
+
+// L7_EVENT_* in l7.c
+const (
+	l7EventTLS     = 1
+	l7EventInbound = 2
+)
 
 type l7Event struct {
 	Fd                  uint64
@@ -929,7 +992,8 @@ func runEventsReader(name string, r *perf.Reader, ch chan<- Event, typ perfMapTy
 			req := &l7.RequestData{
 				Protocol:     l7.Protocol(data[32]),
 				Method:       l7.Method(data[33]),
-				TLS:          data[34] != 0,
+				TLS:          data[34]&l7EventTLS != 0,
+				IsInbound:    data[34]&l7EventInbound != 0,
 				LostBefore:   data[35],
 				KernelTime:   binary.LittleEndian.Uint64(data[24:32]),
 				Status:       l7.Status(int32(binary.LittleEndian.Uint32(data[20:24]))),
@@ -966,9 +1030,10 @@ func runEventsReader(name string, r *perf.Reader, ch chan<- Event, typ perfMapTy
 				continue
 			}
 			event = Event{
-				Type:   EventType(binary.LittleEndian.Uint32(rec.RawSample[0:4])),
-				Pid:    binary.LittleEndian.Uint32(rec.RawSample[4:8]),
-				Reason: EventReason(binary.LittleEndian.Uint32(rec.RawSample[8:12])),
+				Type:      EventType(binary.LittleEndian.Uint32(rec.RawSample[0:4])),
+				Pid:       binary.LittleEndian.Uint32(rec.RawSample[4:8]),
+				Reason:    EventReason(binary.LittleEndian.Uint32(rec.RawSample[8:12])),
+				ParentPid: binary.LittleEndian.Uint32(rec.RawSample[12:16]),
 			}
 		case perfMapTypeTCPEvents:
 			if len(rec.RawSample) < tcpEventSize {
@@ -1051,7 +1116,8 @@ func runRingbufEventsReader(name string, r *ringbuf.Reader, ch chan<- Event) {
 		req := &l7.RequestData{
 			Protocol:     l7.Protocol(data[32]),
 			Method:       l7.Method(data[33]),
-			TLS:          data[34] != 0,
+			TLS:          data[34]&l7EventTLS != 0,
+			IsInbound:    data[34]&l7EventInbound != 0,
 			LostBefore:   data[35],
 			KernelTime:   binary.LittleEndian.Uint64(data[24:32]),
 			Status:       l7.Status(int32(binary.LittleEndian.Uint32(data[20:24]))),

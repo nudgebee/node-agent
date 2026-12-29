@@ -139,7 +139,7 @@ func TestGoTLSFdWalk(t *testing.T) {
 	}
 
 	events := make(chan Event, 10000)
-	tt := NewTracer(0, 0, false, false)
+	tt := NewTracer(0, 0, false, false, false)
 	if err := tt.Run(events); err != nil {
 		t.Fatal(err)
 	}

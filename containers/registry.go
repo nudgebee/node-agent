@@ -111,10 +111,27 @@ type Registry struct {
 	pendingL7Events     []pendingL7Event
 	pendingL7EventsLock sync.Mutex
 
+	// exitedPids holds the containers of processes that exited recently, for the L7
+	// events they sent before that. Those come through another buffer than the exit, so
+	// they may be handled after it. Only the event handler goroutine uses it.
+	exitedPids map[uint32]exitedPid
+
 	// llmDestinations are the endpoints already marked in the kernel as LLM
 	// API destinations (Container.detectLLMEndpoint), keyed by "ip:port".
 	llmDestinations sync.Map
 }
+
+type exitedPid struct {
+	container *Container
+	at        time.Time
+	// The process was gone before its start was handled, and container is its parent's. A
+	// server's child serves the connections of its parent, so this is right for inbound
+	// requests, but for others the child may have been on its way to another container.
+	inboundOnly bool
+}
+
+// exitedPidTTL is how long L7 events are attributed to a process that has exited.
+const exitedPidTTL = 10 * time.Second
 
 // pendingL7Event stores an L7 event that's waiting for its connection to be established
 type pendingL7Event struct {
@@ -169,11 +186,12 @@ func NewRegistry(reg prometheus.Registerer, rawReg prometheus.Registerer, proces
 		containersByPid:        map[uint32]*Container{},
 		containersByPidIgnored: map[uint32]*time.Time{},
 		ecsPending:             ecsPending{},
+		exitedPids:             map[uint32]exitedPid{},
 		ip2fqdn:                common.NewFQDNCache(),
 
 		processInfoCh: processInfoCh,
 		ip_resolver:   ip_resolver,
-		tracer:        ebpftracer.NewTracer(hostNetNs, selfNetNs, *flags.DisableL7Tracing, *flags.EnableLLMCapture),
+		tracer:        ebpftracer.NewTracer(hostNetNs, selfNetNs, *flags.DisableL7Tracing, *flags.EnableLLMCapture, *flags.EnableInboundRequests),
 
 		gpuProcessUsageSampleChan: gpuProcessUsageSampleChan,
 		nodeConstLabels:           NodeConstLabels{MachineID: machineId, SystemUUID: systemUuid, AZ: az, Region: region},
@@ -270,6 +288,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 		case <-ebpfStatsTicker.C:
 			r.updateEbpfStatsAndActiveConns()
 			r.rescanECSPending()
+			r.forgetExitedPids(time.Now())
 		case <-counterEvictTicker.C:
 			r.evictStaleCounterLabels()
 		case now := <-gcTicker.C:
@@ -347,6 +366,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 			case eventTypeInitialScanDone:
 				logs.InitialScanDone()
 			case ebpftracer.EventTypeProcessStart:
+				delete(r.exitedPids, e.Pid)
 				r.containerLock.RLock()
 				c, seen := r.containersByPid[e.Pid]
 				r.containerLock.RUnlock()
@@ -358,21 +378,29 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				case c != nil: // revalidating by cgroup
 					cg, err := proc.ReadCgroup(e.Pid)
 					if err != nil || cg.Id != c.cgroup.Id {
-						r.containerLock.Lock()
-						delete(r.containersByPid, e.Pid)
-						r.containerLock.Unlock()
-						c.onProcessExit(e.Pid, false)
+						r.forgetProcess(e.Pid, c)
 					}
 				}
-				if c := r.getOrCreateContainer(e.Pid); c != nil {
-					// onProcessStart, not ensureProcess: it also replaces a
-					// registered process whose pid was reused.
-					p := c.onProcessStart(e.Pid)
-					if r.processInfoCh != nil && p != nil {
-						r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}
+				if r.startProcess(e.Pid) {
+					continue
+				}
+				if parent := r.containersByPid[e.ParentPid]; parent != nil {
+					if _, err := os.Stat(proc.Path(e.Pid)); errors.Is(err, os.ErrNotExist) {
+						r.exitedPids[e.Pid] = exitedPid{container: parent, at: time.Now(), inboundOnly: true}
 					}
 				}
 			case ebpftracer.EventTypeProcessExec:
+				// A container runtime starts a process in its own cgroup, moves it to the
+				// container's and then executes the program.
+				r.containerLock.RLock()
+				c := r.containersByPid[e.Pid]
+				r.containerLock.RUnlock()
+				if c != nil {
+					if cg, err := proc.ReadCgroup(e.Pid); err == nil && cg.Id != c.cgroup.Id {
+						r.forgetProcess(e.Pid, c)
+						r.startProcess(e.Pid)
+					}
+				}
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
 					c.onProcessExec(r.tracer, e.Pid)
 				}
@@ -383,6 +411,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				r.containerLock.RUnlock()
 				if c != nil {
 					c.onProcessExit(e.Pid, e.Reason == ebpftracer.EventReasonOOMKill)
+					r.exitedPids[e.Pid] = exitedPid{container: c, at: time.Now()}
 				}
 				r.containerLock.Lock()
 				delete(r.containersByPid, e.Pid)
@@ -394,6 +423,7 @@ func (r *Registry) handleEvents(ch <-chan ebpftracer.Event) {
 				}
 
 			case ebpftracer.EventTypeListenOpen:
+				r.tracer.AddListenPort(e.SrcAddr.Port())
 				if c := r.getOrCreateContainer(e.Pid); c != nil {
 					c.ensureProcess(e.Pid)
 					c.onListenOpen(e.Pid, e.SrcAddr, false)
@@ -465,6 +495,29 @@ func containerIdOf(c *Container) ContainerID {
 	return c.id
 }
 
+// forgetProcess removes a process from a container it turned out not to belong to.
+func (r *Registry) forgetProcess(pid uint32, c *Container) {
+	r.containerLock.Lock()
+	delete(r.containersByPid, pid)
+	r.containerLock.Unlock()
+	c.onProcessExit(pid, false)
+}
+
+// startProcess registers a process with its container. It returns false if there is none.
+func (r *Registry) startProcess(pid uint32) bool {
+	c := r.getOrCreateContainer(pid)
+	if c == nil {
+		return false
+	}
+	// onProcessStart, not ensureProcess: it also replaces a registered process whose
+	// pid was reused.
+	p := c.onProcessStart(pid)
+	if r.processInfoCh != nil && p != nil {
+		r.processInfoCh <- ProcessInfo{Pid: p.Pid, ContainerId: c.id, StartedAt: p.StartedAt, Flags: p.Flags}
+	}
+	return true
+}
+
 // processL7Event handles an L7 event, queueing it for retry if the connection isn't found yet
 func (r *Registry) processL7Event(e ebpftracer.Event) {
 	defer func() {
@@ -473,7 +526,17 @@ func (r *Registry) processL7Event(e ebpftracer.Event) {
 			dropL7Event(containerIdOf(r.containersByPid[e.Pid]), "panic", e.Pid, e.Fd, e.L7Request, e.SocketInfo)
 		}
 	}()
-	if c := r.containersByPid[e.Pid]; c != nil {
+	c := r.containerOfL7Event(e)
+	if e.L7Request.IsInbound {
+		if c == nil { // it may be a new child that serves the connection
+			c = r.getOrCreateContainer(e.Pid)
+		}
+		if c != nil {
+			c.onInboundRequest(e.Pid, e.Fd, e.Timestamp, e.L7Request)
+		}
+		return
+	}
+	if c != nil {
 		klog.V(5).Infof("L7_EVENT_CONTAINER_FOUND: pid=%d container=%s", e.Pid, c.id)
 		ip2fqdn, result := c.onL7RequestWithResult(e.Pid, e.Fd, e.Timestamp, e.L7Request, e.SocketInfo)
 		if result == L7RequestConnNotFound {
@@ -482,6 +545,12 @@ func (r *Registry) processL7Event(e ebpftracer.Event) {
 			// arrive before TCP connect events (via perf buffer)
 			r.queueL7EventForRetry(e)
 			return
+		}
+		if e.L7Request.Protocol == l7.ProtocolDNS && len(ip2fqdn) == 0 && r.containersByPid[e.Pid] == nil {
+			// The process has exited. Its container does not track some resolvers (a
+			// loopback or a public address), but the answer still names the address, as
+			// one to a process without a container does.
+			ip2fqdn = r.handleHostDNSRequest(e.L7Request)
 		}
 		for ip, domain := range ip2fqdn {
 			r.ip2fqdn.Put(ip, domain)
@@ -501,6 +570,24 @@ func (r *Registry) processL7Event(e ebpftracer.Event) {
 		for ip, domain := range ip2fqdn {
 			r.ip2fqdn.Put(ip, domain)
 			r.ip_resolver.CacheDNS(ip.String(), domain.FQDN)
+		}
+	}
+}
+
+func (r *Registry) containerOfL7Event(e ebpftracer.Event) *Container {
+	if c := r.containersByPid[e.Pid]; c != nil {
+		return c
+	}
+	if p := r.exitedPids[e.Pid]; e.L7Request.IsInbound || !p.inboundOnly {
+		return p.container
+	}
+	return nil
+}
+
+func (r *Registry) forgetExitedPids(now time.Time) {
+	for pid, p := range r.exitedPids {
+		if now.Sub(p.at) > exitedPidTTL {
+			delete(r.exitedPids, pid)
 		}
 	}
 }
@@ -554,7 +641,7 @@ func (r *Registry) processPendingL7Events() {
 		}
 
 		// Try to process the event
-		c := r.containersByPid[p.event.Pid]
+		c := r.containerOfL7Event(p.event)
 		if c == nil {
 			if p.retryCount < maxRetries {
 				p.retryCount++
@@ -796,18 +883,36 @@ func (r *Registry) updateEbpfStatsAndActiveConns() {
 	cid := ebpftracer.ConnectionId{}
 	stats := ebpftracer.Connection{}
 	tlsRechecked := map[uint32]bool{}
+	pidExited := map[uint32]bool{}
+	var stale []ebpftracer.ConnectionId
 	for iter.Next(&cid, &stats) {
 		r.containerLock.RLock()
 		c := r.containersByPid[cid.PID]
 		r.containerLock.RUnlock()
+		if c == nil && stats.Inbound != 0 {
+			// The kernel deletes an entry when the connection is closed, but not
+			// when its process exits, as each PostgreSQL backend does with one
+			// connection.
+			exited, checked := pidExited[cid.PID]
+			if !checked {
+				_, err := os.Stat(proc.Path(cid.PID))
+				exited = errors.Is(err, os.ErrNotExist)
+				pidExited[cid.PID] = exited
+			}
+			if exited {
+				stale = append(stale, cid)
+			}
+		}
 		if c != nil {
-			c.updateTrafficStats(&TrafficStatsUpdate{
-				Pid:           cid.PID,
-				FD:            cid.FD,
-				BytesSent:     stats.BytesSent,
-				BytesReceived: stats.BytesReceived,
-				Protocol:      stats.Protocol,
-			})
+			if stats.Inbound == 0 {
+				c.updateTrafficStats(&TrafficStatsUpdate{
+					Pid:           cid.PID,
+					FD:            cid.FD,
+					BytesSent:     stats.BytesSent,
+					BytesReceived: stats.BytesReceived,
+					Protocol:      stats.Protocol,
+				})
+			}
 			// A process that keeps one connection open never produces another
 			// connect event, so a libssl miss on its first connect would
 			// otherwise never be retried.
@@ -820,6 +925,8 @@ func (r *Registry) updateEbpfStatsAndActiveConns() {
 	if err := iter.Err(); err != nil {
 		klog.Warningln(err)
 	}
+
+	r.tracer.DeleteConnections(stale)
 
 	// Node.js stats
 	njsIter := r.tracer.NodejsStatsIterator()

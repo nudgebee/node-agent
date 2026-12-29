@@ -161,9 +161,11 @@ func (t *Tracer) Scan(pids []uint32, ch chan<- Event) error {
 	}
 
 	listens := map[uint64]bool{}
+	listenPorts := map[uint16]bool{}
 	for _, s := range socks {
 		if s.Listen {
 			listens[uint64(s.pid)<<32|uint64(s.SAddr.Port())] = true
+			listenPorts[s.SAddr.Port()] = true
 		}
 	}
 
@@ -174,6 +176,9 @@ func (t *Tracer) Scan(pids []uint32, ch chan<- Event) error {
 		if s.Listen {
 			typ = EventTypeListenOpen
 		} else if listens[uint64(s.pid)<<32|uint64(s.SAddr.Port())] || s.DAddr.Port() > s.SAddr.Port() { // inbound
+			if t.inboundRequests && listenPorts[s.SAddr.Port()] {
+				t.addInboundConnection(s, timestamp)
+			}
 			continue
 		}
 		connTimestamp := timestamp
@@ -201,4 +206,13 @@ func (t *Tracer) Scan(pids []uint32, ch chan<- Event) error {
 		}
 	}
 	return nil
+}
+
+func (t *Tracer) addInboundConnection(s sock, timestamp uint64) {
+	id := ConnectionId{FD: s.fd, PID: s.pid}
+	conn := Connection{Timestamp: timestamp, Dport: s.SAddr.Port(), Inbound: connectionInboundJoined}
+	err := t.collection.Maps["active_connections"].Update(id, conn, ebpf.UpdateNoExist)
+	if err != nil && !errors.Is(err, ebpf.ErrKeyExist) { // accepted since the tracer was started
+		klog.Warningln("failed to add an inbound connection:", err)
+	}
 }

@@ -5,6 +5,7 @@ struct proc_event {
     __u32 type;
     __u32 pid;
     __u32 reason;
+    __u32 parent; // of a process that starts
 };
 
 struct {
@@ -39,6 +40,7 @@ int task_newtask(struct trace_event_raw_task_newtask__stub *args)
     struct proc_event e = {
         .type = EVENT_TYPE_PROCESS_START,
         .pid = args->pid,
+        .parent = bpf_get_current_pid_tgid() >> 32,
     };
     bpf_perf_event_output(args, &proc_events, BPF_F_CURRENT_CPU, &e, sizeof(e));
     return 0;
