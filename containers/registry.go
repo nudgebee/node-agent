@@ -546,6 +546,12 @@ func (r *Registry) processL7Event(e ebpftracer.Event) {
 			r.queueL7EventForRetry(e)
 			return
 		}
+		if e.L7Request.Protocol == l7.ProtocolDNS && len(ip2fqdn) == 0 && r.containersByPid[e.Pid] == nil {
+			// The process has exited. Its container does not track some resolvers (a
+			// loopback or a public address), but the answer still names the address, as
+			// one to a process without a container does.
+			ip2fqdn = r.handleHostDNSRequest(e.L7Request)
+		}
 		for ip, domain := range ip2fqdn {
 			r.ip2fqdn.Put(ip, domain)
 			r.ip_resolver.CacheDNS(ip.String(), domain.FQDN)

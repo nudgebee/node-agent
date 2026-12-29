@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/net/http2"
 	"golang.org/x/net/http2/hpack"
+	"inet.af/netaddr"
 )
 
 // inboundCounts collects the inbound metrics: the value of each counter and the
@@ -194,4 +195,26 @@ func TestContainerOfL7Event(t *testing.T) {
 	assert.Equal(t, ContainerID("exited"), get(2, false))
 	assert.Equal(t, ContainerID(""), get(3, true))
 	assert.Equal(t, ContainerID(""), get(4, true))
+}
+
+// The address a process looked up is named even if the process has exited before the
+// answer is handled, also if its resolver is on a loopback or a public address, which are
+// not tracked by default.
+func TestDNSAnswerOfExitedProcess(t *testing.T) {
+	for _, resolver := range []string{"127.0.0.53", "198.51.100.53"} {
+		c := newSocketTestContainer(t, nil)
+		c.l7Stats = NewL7Stats(prometheus.Labels{"container_id": "/k8s/shop/web/app"})
+		r := c.registry
+		r.ip_resolver = c.ip_resolver
+		r.exitedPids = map[uint32]exitedPid{1: {container: c, at: time.Now()}}
+		r.processL7Event(ebpftracer.Event{
+			Pid: 1, Fd: 7, Timestamp: 100,
+			L7Request:  dnsResponse(t, "api.example.com", "203.0.113.7"),
+			SocketInfo: udpSocketInfo("198.51.100.2", 40000, resolver, 53),
+		})
+		d := r.getDomain(netaddr.MustParseIP("203.0.113.7"))
+		if assert.NotNil(t, d, resolver) {
+			assert.Equal(t, "api.example.com", d.FQDN, resolver)
+		}
+	}
 }

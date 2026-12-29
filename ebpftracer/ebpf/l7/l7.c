@@ -223,6 +223,25 @@ struct {
      __uint(max_entries, 1);
 } iovec_buf_heap SEC(".maps");
 
+// The sizes that the protocol checks of a request compare with. The verifier learns new
+// bounds of a value from each comparison with it, and goes through the rest of the program
+// once for each set of bounds: on Linux 6.18 that was more than the million instructions it
+// allows. It knows nothing of a value read from a map, so each check reads its size again.
+struct l7_sizes {
+    __u64 size;
+    __u64 event_size;
+    __u64 total_size;
+};
+
+struct {
+     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+     __type(key, int);
+     __type(value, struct l7_sizes);
+     __uint(max_entries, 1);
+} l7_sizes_heap SEC(".maps");
+
+#define FRESH(x) (*(volatile __u64 *)&(x))
+
 struct trace_event_raw_sys_enter_rw__stub {
     __u64 unused;
     __u64 unused2;
@@ -696,11 +715,18 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         return 0;
     }
 
+    struct l7_sizes *sizes = bpf_map_lookup_elem(&l7_sizes_heap, &zero);
+    if (!sizes) {
+        return 0;
+    }
+    sizes->size = size;
+    sizes->event_size = event_size;
+    sizes->total_size = total_size;
     if (req->protocol == PROTOCOL_UNKNOWN) { // Only detect protocol if it's not already known
         // TLS ClientHello detection — capture SNI to enable LLM provider
         // tagging on long-lived HTTP/2 connections where HPACK :authority
         // decoding fails after a mid-stream agent attach.
-        if (conn->dport == 443 && is_tls_clienthello(payload, size)) {
+        if (conn->dport == 443 && is_tls_clienthello(payload, FRESH(sizes->size))) {
             struct l7_event *e = reserve_l7_event();
             if (!e) { return 0; }
             e->protocol = PROTOCOL_TLS_CLIENTHELLO;
@@ -725,8 +751,8 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         // carry most of the HPACK dynamic table's insertions, so the table
         // was missing them for the life of the connection.
         if (conn->dport != 53 && http2_detection_allowed(conn) &&
-            (is_http2_client_preface(payload, size) ||
-             (is_likely_http2_port(conn->dport) && looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)))) {
+            (is_http2_client_preface(payload, FRESH(sizes->size)) ||
+             (is_likely_http2_port(conn->dport) && looks_like_http2_frame(payload, FRESH(sizes->size), METHOD_HTTP2_CLIENT_FRAMES)))) {
             conn->protocol = PROTOCOL_HTTP2; // Cache for subsequent frames
             struct l7_event *e = reserve_l7_event();
             if (!e) { return 0; }
@@ -740,37 +766,42 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             return 0;
         }
 
-        if (is_http_request(payload)) {
+        // A DNS query starts with a random ID, which the checks below can take for
+        // something else: is_redis_query took one query in ten, and the address it asked
+        // for stayed without a name.
+        if (conn->dport == 53 && is_dns_request(payload, FRESH(sizes->size), &k.stream_id)) {
+            req->protocol = PROTOCOL_DNS;
+        } else if (is_http_request(payload)) {
             req->protocol = PROTOCOL_HTTP;
-        } else if (is_postgres_query(payload, event_size, &req->request_type)) {
+        } else if (is_postgres_query(payload, FRESH(sizes->event_size), &req->request_type)) {
             req->protocol = PROTOCOL_POSTGRES;
-        } else if (is_redis_query(payload, size)) {
+        } else if (is_redis_query(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_REDIS;
-        } else if (is_memcached_query(payload, size)) {
+        } else if (is_memcached_query(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_MEMCACHED;
-        } else if (is_mysql_query(payload, event_size, &req->request_type)) {
+        } else if (is_mysql_query(payload, FRESH(sizes->event_size), &req->request_type)) {
             req->protocol = PROTOCOL_MYSQL;
-        } else if (is_mongo_query(payload, size)) {
+        } else if (is_mongo_query(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_MONGO;
-        } else if (is_rabbitmq_produce(payload, size)) {
+        } else if (is_rabbitmq_produce(payload, FRESH(sizes->size))) {
             struct l7_event *e = reserve_l7_event();
             if (!e) { return 0; }
             e->protocol = PROTOCOL_RABBITMQ;
             e->method = METHOD_PRODUCE;
             send_event(ctx, e, cid, conn);
             return 0;
-        } else if (nats_method(payload, size) == METHOD_PRODUCE) {
+        } else if (nats_method(payload, FRESH(sizes->size)) == METHOD_PRODUCE) {
             struct l7_event *e = reserve_l7_event();
             if (!e) { return 0; }
             e->protocol = PROTOCOL_NATS;
             e->method = METHOD_PRODUCE;
             send_event(ctx, e, cid, conn);
             return 0;
-        } else if (is_cassandra_request(payload, size, &k.stream_id)) {
+        } else if (is_cassandra_request(payload, FRESH(sizes->size), &k.stream_id)) {
             req->protocol = PROTOCOL_CASSANDRA;
-        } else if (is_dns_request(payload, size, &k.stream_id)) {
+        } else if (is_dns_request(payload, FRESH(sizes->size), &k.stream_id)) {
             req->protocol = PROTOCOL_DNS;
-        } else if (http2_detection_allowed(conn) && looks_like_http2_frame(payload, size, METHOD_HTTP2_CLIENT_FRAMES)) {
+        } else if (http2_detection_allowed(conn) && looks_like_http2_frame(payload, FRESH(sizes->size), METHOD_HTTP2_CLIENT_FRAMES)) {
             // HTTP/2 detected on non-standard port
             conn->protocol = PROTOCOL_HTTP2; // Cache for subsequent frames
             struct l7_event *e = reserve_l7_event();
@@ -783,25 +814,25 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
             send_event(ctx, e, cid, conn);
             return 0;
-        } else if (conn->dport == 5672 && (is_rabbitmq_connection(payload, size) || is_amqp_frame(payload, size) || is_amqp_method_frame(payload, size))) {
+        } else if (conn->dport == 5672 && (is_rabbitmq_connection(payload, FRESH(sizes->size)) || is_amqp_frame(payload, FRESH(sizes->size)) || is_amqp_method_frame(payload, FRESH(sizes->size)))) {
             // Port-based hint: RabbitMQ typically runs on port 5672
             req->protocol = PROTOCOL_RABBITMQ;
-        } else if ((conn->dport == 9000 || conn->dport == 8123) && is_clickhouse_query(payload, size)) {
+        } else if ((conn->dport == 9000 || conn->dport == 8123) && is_clickhouse_query(payload, FRESH(sizes->size))) {
             // Port-based hint: ClickHouse typically runs on ports 9000 (native) or 8123 (HTTP)
             req->protocol = PROTOCOL_CLICKHOUSE;
-        } else if (is_rabbitmq_connection(payload, size)) {
+        } else if (is_rabbitmq_connection(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_RABBITMQ;
-        } else if (is_amqp_frame(payload, size)) {
+        } else if (is_amqp_frame(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_RABBITMQ;
-        } else if (is_amqp_method_frame(payload, size)) {
+        } else if (is_amqp_method_frame(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_RABBITMQ;
-        } else if (is_zk_request(payload, total_size)) {
+        } else if (is_zk_request(payload, FRESH(sizes->total_size))) {
             req->protocol = PROTOCOL_ZOOKEEPER;
-        }  else if (is_kafka_request(payload, event_size, &req->request_id)) {
+        }  else if (is_kafka_request(payload, FRESH(sizes->event_size), &req->request_id)) {
             req->protocol = PROTOCOL_KAFKA;
-        } else if (is_dubbo2_request(payload, size)) {
+        } else if (is_dubbo2_request(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_DUBBO2;
-        } else if (is_foundationdb_request(payload, size)) {
+        } else if (is_foundationdb_request(payload, FRESH(sizes->size))) {
             req->protocol = PROTOCOL_FOUNDATIONDB;
         }
         if (req->protocol != PROTOCOL_UNKNOWN) {

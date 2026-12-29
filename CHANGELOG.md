@@ -39,6 +39,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Redis and Memcached requests with a reply over 4 KB are reported, Memcached commands over
   4 KB or shorter than 9 bytes, such as `get k`, and Postgres queries over 4 KB that the
   client sends with `writev` or `sendmsg`.
+- All DNS queries to port 53 are reported. One in ten was taken for a Redis command, because of
+  the random ID it starts with, and was lost with its answer: a connection to the address it
+  asked for could be reported with the IP address instead of the name.
 - Requests that a process sent right before it exited are reported. They were dropped if the
   exit was handled first.
 - What a process started in a running container does (`docker exec`, `kubectl exec`) is reported
