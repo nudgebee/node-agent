@@ -43,17 +43,78 @@ var (
 	ecsMetadataFailures   int
 )
 
-// ecsMetadataPending reports whether the container of the cgroup has to wait for the
-// next attempt to reach the metadata endpoint. Checked before the container is
-// inspected, as this happens on every event of a container without a name.
-func ecsMetadataPending(cgroupId string) bool {
-	return (strings.HasPrefix(cgroupId, "/ecs/") || strings.HasPrefix(cgroupId, "/ecstasks.slice/")) &&
-		ecsMetadataFailures < ecsMetadataMaxFailures && time.Now().Before(ecsMetadataRetryAfter)
+var errECSServiceUnknown = errors.New("the ECS service is not known yet")
+
+// ecsMetadataWaiting reports whether containers have to wait for the next attempt to
+// reach the metadata endpoint.
+func ecsMetadataWaiting() bool {
+	return ecsMetadataFailures < ecsMetadataMaxFailures && time.Now().Before(ecsMetadataRetryAfter)
+}
+
+// ecsPending holds the processes of the containers that wait for their name, by
+// cgroup id. Their events are dropped until then. Used from the registry's event loop only.
+type ecsPending map[string]map[uint32]struct{}
+
+func (p ecsPending) add(cgroupId string, pid uint32) {
+	if p[cgroupId] == nil {
+		p[cgroupId] = map[uint32]struct{}{}
+	}
+	p[cgroupId][pid] = struct{}{}
+}
+
+// wait reports whether the process has to wait because its container does. It saves
+// inspecting the container on every event.
+func (p ecsPending) wait(cgroupId string, pid uint32) bool {
+	if p[cgroupId] == nil || !ecsMetadataWaiting() {
+		return false
+	}
+	p.add(cgroupId, pid)
+	return true
+}
+
+func (p ecsPending) remove(pid uint32) {
+	for _, pids := range p {
+		delete(pids, pid)
+	}
+}
+
+// takeDue removes and returns the processes to report again, if the wait is over.
+func (p ecsPending) takeDue() []uint32 {
+	if len(p) == 0 || ecsMetadataWaiting() {
+		return nil
+	}
+	var res []uint32
+	for cgroupId, pids := range p {
+		for pid := range pids {
+			res = append(res, pid)
+		}
+		delete(p, cgroupId)
+	}
+	return res
+}
+
+// rescanECSPending has the processes of waiting containers reported again once the
+// metadata endpoint may be asked again: an idle process would not cause another event,
+// and the sockets it already has open would be missing. If the endpoint fails again,
+// the containers go back to waiting.
+func (r *Registry) rescanECSPending() {
+	if !r.tracer.Ready() {
+		return
+	}
+	pids := r.ecsPending.takeDue()
+	if len(pids) == 0 {
+		return
+	}
+	go func() { // the event loop has to keep reading the channel
+		if err := r.tracer.Scan(pids, r.events); err != nil {
+			klog.Warningln("failed to scan the processes of ECS containers:", err)
+		}
+	}()
 }
 
 // ecsEnrichMetadata sets the name of the ECS service the container's task belongs
-// to, which its labels don't have. An error means it is not known yet: the caller
-// must not name the container now, as its id would change later.
+// to, which its labels don't have. It returns errECSServiceUnknown if the container
+// must not be named now, as its id would change later.
 func ecsEnrichMetadata(md *ContainerMetadata) error {
 	if md.labels[ecsLabelTaskArn] == "" || md.labels[ecsLabelContainerName] == ecsPauseContainerName {
 		return nil
@@ -64,11 +125,11 @@ func ecsEnrichMetadata(md *ContainerMetadata) error {
 	if u, err := url.Parse(uri); err != nil || u.Scheme != "http" || u.Host != ecsMetadataHost {
 		return nil
 	}
-	if time.Now().Before(ecsMetadataRetryAfter) {
-		if ecsMetadataFailures >= ecsMetadataMaxFailures {
-			return nil
-		}
-		return errors.New("waiting to retry the ECS task metadata endpoint")
+	if ecsMetadataWaiting() {
+		return errECSServiceUnknown
+	}
+	if time.Now().Before(ecsMetadataRetryAfter) { // failed too often to wait for it
+		return nil
 	}
 	service, err := ecsServiceName(uri)
 	if err != nil {
@@ -78,7 +139,8 @@ func ecsEnrichMetadata(md *ContainerMetadata) error {
 			klog.Warningf("failed to get ECS task metadata %d times in a row, using task definition names instead of service names: %s", ecsMetadataFailures, err)
 			return nil
 		}
-		return fmt.Errorf("failed to get ECS task metadata: %w", err)
+		klog.Warningf("failed to get ECS task metadata, next attempt in %s: %s", ecsMetadataRetryInterval, err)
+		return errECSServiceUnknown
 	}
 	ecsMetadataFailures = 0
 	md.ecsService = service

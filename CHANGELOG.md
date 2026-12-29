@@ -37,11 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `--metrics-protocol` / `METRICS_PROTOCOL`: set `otlp` to send metrics as OTLP/HTTP
   instead of Prometheus remote write (the default). Metric names and the `job` and
   `instance` labels are the same over both.
-- Amazon ECS tasks on EC2 instances are monitored. Before, the agent did not recognise
-  their containers and skipped them. A container is named
-  `/ecs/<cluster>/<service>/<task-id>/<container>`, and its logs and traces have
-  `/ecs/<cluster>/<service>` as the service name. The service comes from the ECS task
-  metadata endpoint; the task definition family stands in for a task that has none.
+- Amazon ECS tasks on EC2 instances are monitored under the names of their cluster and
+  service. Before, the agent did not recognise their cgroups and skipped them; only with
+  `ECS_ENABLE_TASK_CPU_MEM_LIMIT=false` it reported them, as `/docker/<name>`. They are
+  now named `/ecs/<cluster>/<service>/<task-id>/<container>`, and their logs and traces
+  have `/ecs/<cluster>/<service>` as the service name. The service comes from the ECS
+  task metadata endpoint (ECS agent 1.63.1 or later); the task definition family stands
+  in if there is none.
 - Open-source release of the Nudgebee Node Agent, forked from
   [coroot/coroot-node-agent](https://github.com/coroot/coroot-node-agent).
 - LLM observability pipeline: detects and parses LLM API traffic

@@ -9,8 +9,12 @@ import (
 	"time"
 
 	"github.com/coroot/coroot-node-agent/cgroup"
+	"github.com/coroot/coroot-node-agent/common"
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"inet.af/netaddr"
 )
 
 const ecsTestURI = "http://169.254.170.2/v4/0f1e2d3c"
@@ -121,14 +125,10 @@ func TestECSMetadataUnavailable(t *testing.T) {
 			answer := failure
 			requested := withECSEndpoint(t, func() (int, string, error) { return answer() })
 			for i := 1; i < ecsMetadataMaxFailures; i++ {
-				require.Error(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)))
-				require.Error(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)), "no request before the retry interval ends")
+				require.ErrorIs(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)), errECSServiceUnknown)
+				require.ErrorIs(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)), errECSServiceUnknown, "no request before the retry interval ends")
 				require.Len(t, *requested, i)
-				assert.True(t, ecsMetadataPending("/ecs/9d7549331be24a6284b12238167e58b7/b2754197"))
-				assert.True(t, ecsMetadataPending("/ecstasks.slice/ecstasks-9d7549331be24a6284b12238167e58b7.slice/docker-b2754197.scope"))
-				assert.False(t, ecsMetadataPending("/docker/b2754197"), "not an ECS container")
 				ecsMetadataRetryAfter = time.Now()
-				assert.False(t, ecsMetadataPending("/ecs/9d7549331be24a6284b12238167e58b7/b2754197"))
 			}
 			for range 2 {
 				md := ecsTestContainer(ecsTestURI)
@@ -136,7 +136,6 @@ func TestECSMetadataUnavailable(t *testing.T) {
 				assert.Equal(t, ContainerID("/ecs/shop/checkout-family/9d7549331be24a6284b12238167e58b7/app"), ecsTestId(md))
 			}
 			require.Len(t, *requested, ecsMetadataMaxFailures)
-			assert.False(t, ecsMetadataPending("/ecs/9d7549331be24a6284b12238167e58b7/b2754197"), "named without the endpoint by now")
 
 			answer = func() (int, string, error) { return 200, `{"ServiceName":"checkout"}`, nil }
 			ecsMetadataRetryAfter = time.Now()
@@ -146,4 +145,60 @@ func TestECSMetadataUnavailable(t *testing.T) {
 			assert.Zero(t, ecsMetadataFailures)
 		})
 	}
+}
+
+// The processes of a container without a name are kept until the next attempt, and then
+// reported again. Only the containers that were found to wait do so.
+func TestECSPending(t *testing.T) {
+	withECSEndpoint(t, func() (int, string, error) { return 0, "", errors.New("connection refused") })
+	p := ecsPending{}
+	assert.Empty(t, p.takeDue())
+	require.Error(t, ecsEnrichMetadata(ecsTestContainer(ecsTestURI)))
+	assert.False(t, p.wait("/docker/a", 1))
+	p.add("/docker/a", 1)
+	assert.True(t, p.wait("/docker/a", 1))
+	assert.True(t, p.wait("/docker/a", 2))
+	assert.True(t, p.wait("/docker/a", 3))
+	assert.False(t, p.wait("/docker/b", 4))
+	p.add("/ecstasks.slice/b", 5)
+	p.remove(2)
+	assert.Empty(t, p.takeDue(), "the endpoint may not be asked yet")
+
+	ecsMetadataRetryAfter = time.Now()
+	assert.False(t, p.wait("/docker/a", 1))
+	assert.ElementsMatch(t, []uint32{1, 3, 5}, p.takeDue())
+	assert.Empty(t, p)
+
+	p.add("/docker/a", 1)
+	ecsMetadataRetryAfter, ecsMetadataFailures = time.Now().Add(time.Minute), ecsMetadataMaxFailures
+	assert.False(t, p.wait("/docker/a", 1), "named without the endpoint by now")
+	assert.Equal(t, []uint32{1}, p.takeDue())
+}
+
+// A scan can report a connection the kernel has reported already.
+func TestConnectionReportedTwice(t *testing.T) {
+	c := newSocketTestContainer(t, nil)
+	c.processes[42] = &Process{Pid: 42}
+	c.activeConnections = map[ConnectionKey]*ActiveConnection{}
+	c.lastConnectionAttempts = map[common.HostPort]time.Time{}
+	c.tcpMetrics = NewTCPMetrics(nil)
+	src, dst := netaddr.MustParseIPPort("192.0.2.1:40000"), netaddr.MustParseIPPort("198.51.100.1:443")
+	common.ConnectionFilter.WhitelistPrefix(netaddr.MustParseIPPrefix("198.51.100.0/24"))
+	opens := func() float64 {
+		ch := make(chan prometheus.Metric, 100)
+		c.tcpMetrics.successful.Collect(ch)
+		close(ch)
+		res := 0.
+		for m := range ch {
+			var out dto.Metric
+			require.NoError(t, m.Write(&out))
+			res += out.GetCounter().GetValue()
+		}
+		return res
+	}
+	c.onConnectionOpen(42, 7, src, dst, dst, 1000, false, time.Millisecond)
+	c.onConnectionOpen(42, 7, src, dst, dst, 1000, false, 0)
+	assert.Equal(t, 1., opens())
+	c.onConnectionOpen(42, 7, src, dst, dst, 2000, false, time.Millisecond)
+	assert.Equal(t, 2., opens(), "a later connection between the same addresses")
 }

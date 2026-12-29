@@ -848,6 +848,10 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 		return
 	}
 
+	if !failed && c.connectionTracked(pid, fd, src, dst, timestamp) {
+		return // reported before, see ebpftracer.Tracer.Scan
+	}
+
 	if failed {
 		c.tcpMetrics.ObserveConnectionFailed(key.Destination(), dstWorkload)
 	} else {
@@ -876,6 +880,13 @@ func (c *Container) onConnectionOpen(pid uint32, fd uint64, src, dst, actualDst 
 		c.dropStaleHTTP2Parser(k, timestamp)
 	}
 	c.lastConnectionAttempts[key.Destination()] = time.Now()
+}
+
+func (c *Container) connectionTracked(pid uint32, fd uint64, src, dst netaddr.IPPort, timestamp uint64) bool {
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	conn := c.activeConnections[ConnectionKey{src: src, dst: dst}]
+	return conn != nil && conn.Pid == pid && conn.Fd == fd && conn.Timestamp == timestamp
 }
 
 // createConnectionFromSocketInfo creates an ActiveConnection from socket info extracted in eBPF
