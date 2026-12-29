@@ -1,5 +1,6 @@
 # The agent image plus what the test VM needs to boot: systemd and a few tools.
-# Build it with the default builder, which can see a local agent image:
+# Build it with the default builder, which can see a local agent image (with Docker Desktop,
+# leave out "--builder default"):
 #
 #   docker build --builder default --build-arg AGENT_IMAGE=<agent-image> -t <test-image> kerneltest
 ARG AGENT_IMAGE
