@@ -9,7 +9,7 @@ var (
 	phpCmd    = regexp.MustCompile(`.*php(-fpm)?\d*\.?\d*$`)
 	pythonCmd = regexp.MustCompile(`.*python\d*\.?\d*$`)
 	rubyCmd   = regexp.MustCompile(`.*ruby\d*\.?\d*$`)
-	nodejsCmd = regexp.MustCompile(`.*node(js)?\d*\.?\d*$`)
+	nodejsCmd = regexp.MustCompile(`.*node(js)?(-?\d+\.?\d*)?$`)
 )
 
 // IsPython reports whether cmd, a command line's first field, is a Python interpreter.

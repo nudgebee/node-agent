@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and gRPC for Python, C++ and Ruby. These replies were skipped, so the clients had no requests,
   latency or received bytes. Of a request written in several parts (`writev`, `sendmsg`), up
   to 32 parts are read and counted as sent, instead of only the first.
+- `db.statement` of a MySQL query no longer starts with binary data. Clients of MySQL 8.0.23
+  and later, such as the `mysql` command, put the query's attributes before its text.
+- A scrape of more than 16 MiB is sent as several remote-write requests. As one, it could be
+  over the receiver's size limit (32 MiB in Prometheus and VictoriaMetrics), and its metrics
+  were lost.
+- A Node.js binary named like `node-20`, as on Amazon Linux, is recognised as Node.js.
 
 ### Added
 

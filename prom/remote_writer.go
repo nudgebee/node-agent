@@ -32,6 +32,10 @@ import (
 
 const RemoteWriteTimeout = 30 * time.Second
 
+// Receivers refuse a request over their size limit (32 MiB uncompressed in Prometheus and
+// VictoriaMetrics), and a refused request is dropped, so a large scrape goes as several.
+const maxWriteRequestSize = 16 << 20
+
 // Values of --metrics-protocol.
 const (
 	protocolPrometheus = "prometheus"
@@ -255,11 +259,37 @@ func (a *Agent) encode(mfs []*dto.MetricFamily, timestamp int64) ([][]byte, erro
 	if a.protocol == protocolOTLP {
 		return encodeOTLP(mfs, timestamp, a.labels)
 	}
-	decompressed, err := buildWriteRequest(mfs, timestamp, a.labels).Marshal()
-	if err != nil {
-		return nil, err
+	var payloads [][]byte
+	for _, wr := range splitWriteRequest(buildWriteRequest(mfs, timestamp, a.labels), maxWriteRequestSize) {
+		decompressed, err := wr.Marshal()
+		if err != nil {
+			return nil, err
+		}
+		payloads = append(payloads, snappy.Encode(nil, decompressed))
 	}
-	return [][]byte{snappy.Encode(nil, decompressed)}, nil
+	return payloads, nil
+}
+
+// splitWriteRequest packs the series of wr into requests of about maxSize uncompressed
+// bytes.
+func splitWriteRequest(wr *prompb.WriteRequest, maxSize int) []*prompb.WriteRequest {
+	if wr.Size() <= maxSize {
+		return []*prompb.WriteRequest{wr}
+	}
+	var parts []*prompb.WriteRequest
+	part := &prompb.WriteRequest{Metadata: wr.Metadata}
+	size := part.Size()
+	for _, ts := range wr.Timeseries {
+		s := ts.Size()
+		if size+s > maxSize && len(part.Timeseries) > 0 {
+			parts = append(parts, part)
+			part = &prompb.WriteRequest{}
+			size = 0
+		}
+		part.Timeseries = append(part.Timeseries, ts)
+		size += s
+	}
+	return append(parts, part)
 }
 
 func (a *Agent) writeToSpool(timestamp int64, part int, payload []byte) error {

@@ -43,12 +43,12 @@ const (
 	chMaxQuerySize           = 1024
 )
 
-type chReader struct {
+type byteReader struct {
 	data []byte
 	off  int
 }
 
-func (r *chReader) uvarint() (uint64, bool) {
+func (r *byteReader) uvarint() (uint64, bool) {
 	if r.off >= len(r.data) {
 		return 0, false
 	}
@@ -60,7 +60,7 @@ func (r *chReader) uvarint() (uint64, bool) {
 	return v, true
 }
 
-func (r *chReader) byte() (byte, bool) {
+func (r *byteReader) byte() (byte, bool) {
 	if r.off >= len(r.data) {
 		return 0, false
 	}
@@ -69,20 +69,25 @@ func (r *chReader) byte() (byte, bool) {
 	return b, true
 }
 
-func (r *chReader) skip(n int) bool {
-	if n < 0 || n > len(r.data)-r.off {
-		return false
-	}
-	r.off += n
-	return true
+func (r *byteReader) skip(n int) bool {
+	_, ok := r.bytes(n)
+	return ok
 }
 
-func (r *chReader) skipStr() bool {
+func (r *byteReader) bytes(n int) ([]byte, bool) {
+	if n < 0 || n > len(r.data)-r.off {
+		return nil, false
+	}
+	r.off += n
+	return r.data[r.off-n : r.off], true
+}
+
+func (r *byteReader) skipStr() bool {
 	l, ok := r.uvarint()
 	return ok && l <= uint64(len(r.data)-r.off) && r.skip(int(l))
 }
 
-func (r *chReader) skipStrings(n int) bool {
+func (r *byteReader) skipStrings(n int) bool {
 	for i := 0; i < n; i++ {
 		if !r.skipStr() {
 			return false
@@ -91,7 +96,7 @@ func (r *chReader) skipStrings(n int) bool {
 	return true
 }
 
-func (r *chReader) skipUvarints(n int) bool {
+func (r *byteReader) skipUvarints(n int) bool {
 	for i := 0; i < n; i++ {
 		if _, ok := r.uvarint(); !ok {
 			return false
@@ -100,7 +105,7 @@ func (r *chReader) skipUvarints(n int) bool {
 	return true
 }
 
-func (r *chReader) flag() (byte, bool) {
+func (r *byteReader) flag() (byte, bool) {
 	b, ok := r.byte()
 	return b, ok && b <= 1
 }
@@ -109,7 +114,7 @@ func (r *chReader) flag() (byte, bool) {
 // starts as a Query packet ends: query parameters, then one of the packets
 // that follow a Query (src/Client/Connection.cpp).
 func chQueryEnd(b []byte, rev uint64) bool {
-	r := &chReader{data: b}
+	r := &byteReader{data: b}
 	if rev >= chRevParameters {
 		for {
 			if r.off == len(r.data) {
@@ -180,7 +185,7 @@ func isIdentByte(c byte) bool {
 // settingName skips the name of a setting or a query parameter, which is an
 // identifier; an empty name ends the list. A name that isn't an identifier
 // means the packet was read with the wrong layout.
-func (r *chReader) settingName() (end bool, ok bool) {
+func (r *byteReader) settingName() (end bool, ok bool) {
 	l, ok := r.uvarint()
 	if !ok || l > uint64(len(r.data)-r.off) {
 		return false, false
@@ -199,7 +204,7 @@ func (r *chReader) settingName() (end bool, ok bool) {
 // layout isn't one of chLayouts, or whose query can't be read, gives ok with
 // an empty query: the connection is still ClickHouse.
 func ParseClickhouse(payload []byte) (query string, ok bool) {
-	r := &chReader{data: payload}
+	r := &byteReader{data: payload}
 	if _, ok := r.byte(); !ok { // packet type (Query)
 		return "", false
 	}
@@ -261,7 +266,7 @@ func ParseClickhouse(payload []byte) (query string, ok bool) {
 }
 
 // query reads the rest of a Query packet, laid out for revision rev.
-func (r *chReader) query(rev uint64, iface byte) (string, bool) {
+func (r *byteReader) query(rev uint64, iface byte) (string, bool) {
 	if iface == chInterfaceHTTP && rev >= chRevHTTPHandler {
 		if !r.skipStrings(2) { // HTTP handler name, request URL
 			return "", false
