@@ -20,19 +20,20 @@ The test image is the agent image with systemd, Python and a few tools added, wh
    * Distribution kernels from [coroot/ci-kernels](https://github.com/coroot/ci-kernels), repackaged from the distributions' own packages. Pass a full image reference, such as `ghcr.io/coroot/ci-kernels:4.18-el8`.
 2. The test image is exported and packed into an initramfs together with the kernel modules. The `init` script from this directory becomes PID 1.
 3. QEMU boots the kernel with that initramfs. No disk image or operating system install is involved.
-4. `init` loads the conntrack modules if the kernel has them as modules, then starts systemd. systemd runs the agent, an HTTP and HTTPS server and their client (`traffic.py`) as services, so the agent sees them the way it sees services on a real host.
+4. `init` loads the conntrack modules if the kernel has them as modules, then starts systemd. systemd runs the agent, an HTTP and HTTPS server, their client and a process that uses some CPU (`traffic.py`) as services, so the agent sees them the way it sees services on a real host.
 5. The test passes when all of these hold:
    * the agent serves `/metrics`;
    * it reports the TCP connections between the two services (`container_net_tcp_successful_connects_total`, `container_net_tcp_listen_info`);
    * it reports their HTTP and HTTPS requests (`container_http_requests_total`). The HTTPS requests go through the OpenSSL uprobes;
-   * after 15 seconds of parallel HTTPS traffic, the agent is still running and the kernel has not logged an error.
+   * after 15 seconds of parallel HTTPS traffic, the agent is still running and the kernel has not logged an error;
+   * it uploads CPU profiles of a Go process (the agent itself) and of a Python process, with their function names. The two go through different eBPF programs.
 
 The script prints `KERNELTEST PASS` or `KERNELTEST FAIL` followed by the reason, and exits with 0 or 1.
 
 ## Requirements
 
 Docker is the only requirement. If `qemu-system-x86_64` is not installed, QEMU runs in a container.
-With `/dev/kvm` a run takes about a minute. Without it QEMU falls back to emulation, which is several times slower.
+With `/dev/kvm` a run takes about three minutes, most of it waiting for the profiles: the agent collects them once a minute, and only of processes older than a minute. Without it QEMU falls back to emulation, which is slower.
 
 ## CI
 
