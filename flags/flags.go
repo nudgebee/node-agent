@@ -12,6 +12,7 @@ var (
 	ListenAddress              = kingpin.Flag("listen", "Listen address - ip:port or :port (default 0.0.0.0:80, or 127.0.0.1:10300 when --metrics-endpoint is set)").Envar("LISTEN").String()
 	CgroupRoot                 = kingpin.Flag("cgroupfs-root", "The mount point of the host cgroupfs root").Default("/sys/fs/cgroup").Envar("CGROUPFS_ROOT").String()
 	DisableLogParsing          = kingpin.Flag("disable-log-parsing", "Disable container log parsing").Default("false").Envar("DISABLE_LOG_PARSING").Bool()
+	DisableNodeLogs            = kingpin.Flag("disable-node-logs", "Disable collecting the logs of the kernel, the kubelet and, if it is not monitored as a container, the container runtime from journald").Default("false").Envar("DISABLE_NODE_LOGS").Bool()
 	DisableJsonLogParsing      = kingpin.Flag("disable-json-log-parsing", "Disable extracting the message, severity, and attributes from JSON-formatted logs").Default("false").Envar("DISABLE_JSON_LOG_PARSING").Bool()
 	LogsJsonFieldsAsAttributes = kingpin.Flag("logs-json-fields-as-attributes", "Export a JSON-formatted log as its message, with its other fields as record attributes, instead of as the line it was written as").Default("false").Envar("LOGS_JSON_FIELDS_AS_ATTRIBUTES").Bool()
 	DisablePinger              = kingpin.Flag("disable-pinger", "Don't ping upstreams").Default("true").Envar("DISABLE_PINGER").Bool()

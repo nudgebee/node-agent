@@ -102,7 +102,7 @@ func TestInitGzipsRequests(t *testing.T) {
 		dlv, retrying = prevDlv, prevRetrying
 	})
 
-	Init("machine-id", "host-a", "test")
+	Init("machine-id", "host-a", "test", false)
 	provider, ok := otel.GetLoggerProvider().(*sdk.LoggerProvider)
 	require.True(t, ok)
 	t.Cleanup(func() { _ = provider.Shutdown(context.Background()) })

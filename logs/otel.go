@@ -29,8 +29,10 @@ import (
 var (
 	otelLogger otelLogs.Logger
 	retrying   *retryingExporter
-	// nodeName is set on every Kubernetes container's records as k8s.node.name.
-	nodeName string
+	// nodeName is set on every Kubernetes container's records as k8s.node.name, and
+	// on the node logs if onKubernetes.
+	nodeName     string
+	onKubernetes bool
 )
 
 // ownerRefresh is how often a container whose pod's owners are not all known looks
@@ -125,17 +127,23 @@ func PatternExtractionRateLimiter() *rate.Limiter {
 	return rate.NewLimiter(rate.Limit(limit), max(1, int(limit*10)))
 }
 
-func Init(machineId, hostname, version string) {
+// setNode sets the node name of exported records: the host name if none is configured.
+func setNode(hostname string, kubernetes bool) {
+	nodeName = *flags.NodeName
+	if nodeName == "" {
+		nodeName = hostname
+	}
+	onKubernetes = kubernetes
+}
+
+func Init(machineId, hostname, version string, kubernetes bool) {
 	endpointUrl := *flags.LogsEndpoint
 	if endpointUrl == nil {
 		klog.Infoln("no OpenTelemetry logs collector endpoint configured")
 		return
 	}
 	klog.Infoln("OpenTelemetry logs collector endpoint:", endpointUrl.String())
-	nodeName = *flags.NodeName
-	if nodeName == "" {
-		nodeName = hostname
-	}
+	setNode(hostname, kubernetes)
 	if file := *flags.LogsPositionsFile; file != "" {
 		p, err := loadPositions(file, *flags.LogsMaxPositionAge)
 		if err != nil {
@@ -402,6 +410,18 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 	}
 	// Outside Kubernetes, every record has the same resource.
 	res := resource.NewSchemaless(base...)
+	return recordEmitter(func(now time.Time) *resource.Resource {
+		if k8s != nil {
+			return k8s.resource(base, now)
+		}
+		return res
+	}, src)
+}
+
+// recordEmitter exports messages with the resource resourceAt returns for the time
+// they are emitted at, and extra as attributes of every record. src is as in
+// OtelLogEmitter.
+func recordEmitter(resourceAt func(now time.Time) *resource.Resource, src *Source, extra ...attribute.KeyValue) logparser.OnMsgCallbackF {
 	return func(ts time.Time, level logparser.Level, patternHash string, msg string, attributes map[string]string, stream string, offset int64) {
 		body := stripANSI(msg)
 		// The parser reads the line as written, so a coloured level word
@@ -432,11 +452,9 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 			attrs = slices.DeleteFunc(attrs, func(a attribute.KeyValue) bool { return a.Key == logIostreamKey })
 			attrs = append(attrs, logIostreamKey.String(stream))
 		}
+		attrs = append(attrs, extra...)
 
 		now := time.Now()
-		if k8s != nil {
-			res = k8s.resource(base, now)
-		}
 
 		record := otelLogs.NewLogRecord(otelLogs.LogRecordConfig{
 			Timestamp:         &ts,
@@ -446,7 +464,7 @@ func OtelLogEmitter(containerId string, k8s *K8sContainer, src *Source) logparse
 			SeverityText:      &severityText,
 			SeverityNumber:    &severityNumber,
 			Body:              &body,
-			Resource:          res, // schemaless, so merging it into the provider's never fails and drops the record
+			Resource:          resourceAt(now), // schemaless, so merging it into the provider's never fails and drops the record
 			Attributes:        &attrs,
 		})
 		if dlv == nil {

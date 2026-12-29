@@ -65,6 +65,8 @@ var metrics = struct {
 	GpuMemoryUsagePercent *prometheus.Desc
 
 	Ip2Fqdn *prometheus.Desc
+
+	NodeLogMessages *prometheus.Desc
 }{
 	ContainerInfo: metric("container_info", "Meta information about the container", "image", "systemd_triggered_by", "systemd_type"),
 
@@ -113,6 +115,9 @@ var metrics = struct {
 	// It gets machine_id/system_uuid/az/region from the wrapped registerer,
 	// so it does NOT need constLabelNames.
 	Ip2Fqdn: prometheus.NewDesc("ip_to_fqdn", "Mapping IP addresses to FQDNs based on DNS requests initiated by containers", []string{"ip", "fqdn"}, nil),
+
+	// Like Ip2Fqdn, emitted by Registry.Collect.
+	NodeLogMessages: prometheus.NewDesc("node_log_messages_total", "Number of kernel and kubelet messages, and of container runtime messages if the runtime is not monitored as a container, grouped by the automatically extracted repeated pattern", []string{"source", "level", "pattern_hash", "sample"}, nil),
 
 	PythonThreadLockWaitTime:   metric("container_python_thread_lock_wait_time_seconds", "Time spent waiting acquiring GIL in seconds"),
 	NodejsEventLoopBlockedTime: metric("container_nodejs_event_loop_blocked_time_seconds_total", "Total time the Node.js event loop spent blocked"),

@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A coloured log line whose level word the parser could not see through the colour
   codes (`ESC[31mERROR ESC[0m`) gets its severity from the uncoloured line, instead of
   being exported with none.
+- A journald message keeps the severity it was logged with, unless it has a level field:
+  a kernel "INFO: task … blocked for more than 120 seconds" is an error. A line a service
+  writes to stdout or stderr has none, so it is read from the line, as before, but is no
+  longer info if the line does not say.
 - Built with Go 1.27.5 (was 1.26.10).
 - Cilium's conntrack and backend maps are read without importing Cilium's Go packages.
   While Cilium migrates its backend map from v2 to v3, the v3 map is used; before, the
@@ -31,6 +35,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Node logs: the messages of the kernel and the kubelet are read from journald and
+  exported under the service name `/node`, with the source in `log.source`. Errors are
+  counted in `node_log_messages_total`. `--disable-node-logs` / `DISABLE_NODE_LOGS` turns
+  them off. The container runtime is normally monitored as a container, and its logs stay
+  under that name, such as `/system.slice/containerd.service`; they are node logs only if
+  it is not, for example because `IGNORE_CONTROL_PLANE` names it.
 - `container_resources_memory_working_set_bytes`: memory usage minus inactive
   page cache, computed the same way as the kubelet's
   `container_memory_working_set_bytes` (cgroup v1 and v2).
