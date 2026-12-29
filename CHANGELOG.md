@@ -36,8 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and gRPC for Python, C++ and Ruby. These replies were skipped, so the clients had no requests,
   latency or received bytes. Of a request written in several parts (`writev`, `sendmsg`), up
   to 32 parts are read and counted as sent, instead of only the first.
-- Redis and Memcached requests with a reply over 4 KB are reported, and Memcached commands
-  shorter than 9 bytes, such as `get k`.
+- Redis and Memcached requests with a reply over 4 KB are reported, Memcached commands over
+  4 KB or shorter than 9 bytes, such as `get k`, and Postgres queries over 4 KB that the
+  client sends with `writev` or `sendmsg`.
 - Requests that a process sent right before it exited are reported. They were dropped if the
   exit was handled first.
 - What a process started in a running container does (`docker exec`, `kubectl exec`) is reported

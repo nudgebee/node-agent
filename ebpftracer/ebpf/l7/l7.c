@@ -98,6 +98,7 @@
 
 #define L7_EVENT_TLS     1 // payload came from a TLS library hook, i.e. it is plaintext
 #define L7_EVENT_INBOUND 2 // the process serves the request, see inbound.c
+#define L7_EVENT_CUT     4 // more data follows the payload, and payload_size does not say so
 
 struct l7_event {
     __u64 fd;
@@ -313,6 +314,9 @@ void output_l7_event(void *ctx, struct l7_event *e, struct connection_id cid, st
         conn->l7_lost |= e->method == METHOD_HTTP2_SERVER_FRAMES ? L7_LOST_READS : L7_LOST_WRITES;
     } else if (e->lost_before) {
         conn->l7_lost = 0;
+    }
+    if (e->flags & L7_EVENT_CUT) { // the next event comes after a gap
+        conn->l7_lost |= e->method == METHOD_HTTP2_SERVER_FRAMES ? L7_LOST_READS : L7_LOST_WRITES;
     }
 }
 
@@ -590,6 +594,9 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     char* payload = buf;
     // The size to report and to compare lengths with. size itself is what payload holds.
     __u64 event_size = size;
+    // L7_EVENT_CUT if there are more buffers than read_iovec goes through, else 0.
+    // Without a branch, as the verifier would go through the rest once for each value.
+    __u64 cut = ((MAX_IOVEC_SIZE - iovlen) >> 63) * L7_EVENT_CUT;
     if (iovlen) {
         payload = bpf_map_lookup_elem(&iovec_buf_heap, &zero);
         if (!payload) {
@@ -644,7 +651,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
     }
 
     if (conn->inbound) {
-        return inbound_response(ctx, cid, conn, payload, size, event_size, total_size);
+        return inbound_response(ctx, cid, conn, payload, size, event_size, total_size, cut);
     }
 
     if (conn != &conn_on_stack && llm_capture(&cid, conn, 0, payload, size, total_size)) {
@@ -680,6 +687,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
         }
         e->protocol = PROTOCOL_HTTP2;
         e->method = METHOD_HTTP2_CLIENT_FRAMES;
+        e->flags = cut;
         e->duration = bpf_ktime_get_ns();
         e->payload_size = event_size;
         COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
@@ -724,6 +732,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             if (!e) { return 0; }
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_CLIENT_FRAMES;
+            e->flags = cut;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
@@ -733,7 +742,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
 
         if (is_http_request(payload)) {
             req->protocol = PROTOCOL_HTTP;
-        } else if (is_postgres_query(payload, size, &req->request_type)) {
+        } else if (is_postgres_query(payload, event_size, &req->request_type)) {
             req->protocol = PROTOCOL_POSTGRES;
         } else if (is_redis_query(payload, size)) {
             req->protocol = PROTOCOL_REDIS;
@@ -768,6 +777,7 @@ int trace_enter_write(void *ctx, __u64 fd, __u16 is_tls, char *buf, __u64 size, 
             if (!e) { return 0; }
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_CLIENT_FRAMES;
+            e->flags = cut;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_WRITES, e->payload, size, payload);
@@ -926,6 +936,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
 
     int zero = 0;
     char *payload = buf;
+    __u64 cut = 0; // L7_EVENT_CUT or 0
     if (is_iovec) {
         payload = bpf_map_lookup_elem(&iovec_buf_heap, &zero);
         if (!payload) {
@@ -936,6 +947,8 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
         if (!size) {
             return 0;
         }
+        // The data is in more buffers than read_iovec goes through. See trace_enter_write.
+        cut = ((size - MAX_PAYLOAD_SIZE) >> 63 & (size - total_size) >> 63) * L7_EVENT_CUT;
         if (size < MAX_PAYLOAD_SIZE) {
             event_size = size;
         }
@@ -943,7 +956,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
     }
 
     if (conn->inbound) {
-        return inbound_request(ctx, cid, conn, payload, ret, event_size, total_size);
+        return inbound_request(ctx, cid, conn, payload, ret, event_size, total_size, cut);
     }
 
     if (conn != &conn_on_stack && llm_capture(&cid, conn, 1, payload, ret, total_size)) {
@@ -977,6 +990,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
     if (conn->protocol == PROTOCOL_HTTP2) {
         e->protocol = PROTOCOL_HTTP2;
         e->method = METHOD_HTTP2_SERVER_FRAMES;
+        e->flags = cut;
         e->duration = bpf_ktime_get_ns();
         e->payload_size = event_size;
         COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);
@@ -1012,6 +1026,7 @@ int trace_exit_read(void *ctx, __u64 id, __u32 pid, __u16 is_tls, long int ret, 
             conn->protocol = PROTOCOL_HTTP2;
             e->protocol = PROTOCOL_HTTP2;
             e->method = METHOD_HTTP2_SERVER_FRAMES;
+            e->flags = cut;
             e->duration = bpf_ktime_get_ns();
             e->payload_size = event_size;
             COPY_PAYLOAD_RINGBUF(conn, L7_LOST_READS, e->payload, ret, payload);

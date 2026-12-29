@@ -108,14 +108,14 @@ int sys_exit_accept4(struct trace_event_raw_sys_exit__stub *ctx) {
 
 static inline __attribute__((__always_inline__))
 int send_inbound_frames(void *ctx, struct connection_id cid, struct connection *conn, __u8 method,
-                        char *payload, __u64 size, __u64 event_size) {
+                        char *payload, __u64 size, __u64 event_size, __u64 cut) {
     struct l7_event *e = reserve_l7_event();
     if (!e) {
         return 0;
     }
     e->protocol = PROTOCOL_HTTP2;
     e->method = method;
-    e->flags = L7_EVENT_INBOUND;
+    e->flags = L7_EVENT_INBOUND | cut;
     e->duration = bpf_ktime_get_ns();
     e->payload_size = event_size;
     COPY_PAYLOAD_RINGBUF(conn, method == METHOD_HTTP2_SERVER_FRAMES ? L7_LOST_READS : L7_LOST_WRITES,
@@ -147,7 +147,12 @@ int is_postgres_inbound_query(char *buf, __u64 size, __u64 event_size, __u8 know
         return 1; // a long query may be read in several parts
     }
     if (cmd == 'Q') {
-        return next == event_size;
+        if (next <= event_size || event_size < MAX_PAYLOAD_SIZE || next >= 1 << 24) {
+            return next == event_size;
+        }
+        // The first part of a long query: PostgreSQL reads 8 KB at a time. Its text follows.
+        bpf_read(buf + 5, cmd);
+        return (cmd >= ' ' && cmd <= '~') || (cmd >= '\t' && cmd <= '\r');
     }
     // Parse and Bind are followed by another message of the extended protocol.
     if (next + 5 > size) {
@@ -264,10 +269,10 @@ int is_kafka_inbound_request(char *buf, __u64 size, __u64 event_size, __s16 *str
 // payload. event_size is the size to compare lengths with, see trace_exit_read.
 static inline __attribute__((__always_inline__))
 int inbound_request(void *ctx, struct connection_id cid, struct connection *conn, char *payload,
-                    __u64 size, __u64 event_size, __u64 total_size) {
+                    __u64 size, __u64 event_size, __u64 total_size, __u64 cut) {
     __u8 protocol = conn->protocol;
     if (protocol == PROTOCOL_HTTP2) {
-        return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_CLIENT_FRAMES, payload, size, event_size);
+        return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_CLIENT_FRAMES, payload, size, event_size, cut);
     }
     if (protocol == PROTOCOL_UNKNOWN) {
         // A protocol that is not supported: stop looking.
@@ -343,7 +348,7 @@ int inbound_request(void *ctx, struct connection_id cid, struct connection *conn
              looks_like_http2_frame(p, size, METHOD_HTTP2_CLIENT_FRAMES))) {
             conn->protocol = PROTOCOL_HTTP2;
             conn->close_event = 1;
-            return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_CLIENT_FRAMES, p, size, event_size);
+            return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_CLIENT_FRAMES, p, size, event_size, cut);
         }
     }
     // The start of a message that the server reads on its own is put in front of the
@@ -408,10 +413,10 @@ int inbound_request(void *ctx, struct connection_id cid, struct connection *conn
 // inbound_response handles data that a server is about to write.
 static inline __attribute__((__always_inline__))
 int inbound_response(void *ctx, struct connection_id cid, struct connection *conn, char *payload,
-                     __u64 size, __u64 event_size, __u64 total_size) {
+                     __u64 size, __u64 event_size, __u64 total_size, __u64 cut) {
     __u8 protocol = conn->protocol;
     if (protocol == PROTOCOL_HTTP2) {
-        return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_SERVER_FRAMES, payload, size, event_size);
+        return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_SERVER_FRAMES, payload, size, event_size, cut);
     }
     if (protocol == PROTOCOL_UNKNOWN) {
         // The requests on an HTTP/2 connection that was open before the agent started
@@ -421,7 +426,7 @@ int inbound_response(void *ctx, struct connection_id cid, struct connection *con
             looks_like_http2_frame(payload, size, METHOD_HTTP2_SERVER_FRAMES)) {
             conn->protocol = PROTOCOL_HTTP2;
             conn->close_event = 1;
-            return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_SERVER_FRAMES, payload, size, event_size);
+            return send_inbound_frames(ctx, cid, conn, METHOD_HTTP2_SERVER_FRAMES, payload, size, event_size, cut);
         }
         return 0;
     }
