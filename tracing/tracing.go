@@ -331,14 +331,19 @@ func (t *Trace) HttpRequest(method, path string, status l7.Status, duration time
 // http.path carry the normalized path (query string dropped, ID segments
 // templated, the same rules as the HTTP metrics' path label) because trace
 // backends group on them: the raw path made one group per session or record
-// ID. The exact request URL is kept in url.full.
+// ID. The exact request URL is kept in url.full. With no path (an HTTP/2
+// request whose :path header was not decoded) the URLs name only the
+// destination, and http.path is left out.
 func httpURLAttributes(scheme, host, path string) []attribute.KeyValue {
 	normalized := common.NormalizeHTTPPath(path)
-	return []attribute.KeyValue{
+	attrs := []attribute.KeyValue{
 		semconv.HTTPURL(fmt.Sprintf("%s://%s%s", scheme, host, normalized)),
-		attribute.Key("http.path").String(normalized),
 		attribute.Key("url.full").String(fmt.Sprintf("%s://%s%s", scheme, host, path)),
 	}
+	if normalized != "" {
+		attrs = append(attrs, attribute.Key("http.path").String(normalized))
+	}
+	return attrs
 }
 
 func (t *Trace) Http2Request(method, path, scheme string, status, grpcStatus l7.Status, duration time.Duration) {
@@ -348,9 +353,9 @@ func (t *Trace) Http2Request(method, path, scheme string, status, grpcStatus l7.
 	if method == "" {
 		method = "unknown"
 	}
-	if path == "" {
-		path = "/unknown"
-	}
+	// An empty path stays empty: the parser missed the :path header (HPACK state
+	// lost, or the connection was joined mid-stream). A made-up "/unknown" path
+	// read as a real route in every trace view.
 	if scheme == "" {
 		scheme = "unknown"
 	}
